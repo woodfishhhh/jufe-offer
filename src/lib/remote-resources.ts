@@ -19,14 +19,18 @@ function readRemoteBaseUrl() {
   }
 }
 
-export async function readRemoteResourceList(category: string) {
+export async function readRemoteResourcesForQuery(searchParams: URLSearchParams) {
   const remoteBaseUrl = readRemoteBaseUrl();
   if (!remoteBaseUrl) {
     throw new Error("Remote resource API base URL is not configured.");
   }
 
   const remoteUrl = new URL("/api/resources", remoteBaseUrl);
-  remoteUrl.searchParams.set("category", category);
+  for (const key of ["q", "category", "featured", "sort"] as const) {
+    const value = searchParams.get(key);
+    if (value) remoteUrl.searchParams.set(key, value);
+  }
+
   const response = await fetch(remoteUrl, {
     headers: { Accept: "application/json" },
     cache: "no-store",
@@ -43,6 +47,12 @@ export async function readRemoteResourceList(category: string) {
   }
 
   return payload.data as ResourceDto[];
+}
+
+export async function readRemoteResourceList(category: string) {
+  const params = new URLSearchParams();
+  if (category) params.set("category", category);
+  return readRemoteResourcesForQuery(params);
 }
 
 export async function proxyRemoteResourceRequest(request: NextRequest, pathname: string) {

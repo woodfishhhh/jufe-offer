@@ -8,6 +8,7 @@ type RateLimitPolicy = {
   maxAttempts: number;
 };
 
+const MAX_BUCKETS = 2048;
 const buckets = new Map<string, Bucket>();
 
 const DEFAULT_POLICY: RateLimitPolicy = {
@@ -15,13 +16,19 @@ const DEFAULT_POLICY: RateLimitPolicy = {
   maxAttempts: 8,
 };
 
-function cleanExpiredBuckets(now: number) {
-  if (buckets.size < 1024) return;
+function enforceBucketCapacity(now: number) {
+  if (buckets.size < MAX_BUCKETS) return;
 
   for (const [key, bucket] of buckets) {
     if (now >= bucket.resetAt) {
       buckets.delete(key);
     }
+  }
+
+  while (buckets.size >= MAX_BUCKETS) {
+    const oldestKey = buckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    buckets.delete(oldestKey);
   }
 }
 
@@ -31,12 +38,14 @@ export function consumeRateLimit(
   cost = 1,
 ) {
   const now = Date.now();
-  cleanExpiredBuckets(now);
   const current = buckets.get(key);
 
   if (!current || now >= current.resetAt) {
     if (cost > policy.maxAttempts) {
       return { ok: false as const, retryAfterMs: policy.windowMs };
+    }
+    if (!current) {
+      enforceBucketCapacity(now);
     }
     buckets.set(key, { count: cost, resetAt: now + policy.windowMs });
     return { ok: true as const, remaining: policy.maxAttempts - cost };
@@ -55,4 +64,8 @@ export function consumeRateLimit(
 
 export function resetRateLimit(key: string) {
   buckets.delete(key);
+}
+
+export function getRateLimitBucketCount() {
+  return buckets.size;
 }

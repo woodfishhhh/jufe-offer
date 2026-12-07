@@ -1,6 +1,10 @@
 import { NextRequest } from "next/server";
 import { jsonError, zodErrorResponse } from "@/lib/http";
 import { buildResourcesIcs } from "@/lib/ics";
+import {
+  readRemoteResourcesForQuery,
+  shouldUseRemoteResources,
+} from "@/lib/remote-resources";
 import { getResourceIndex } from "@/lib/resource-index";
 import { resourceQuerySchema } from "@/schemas/resource";
 
@@ -23,8 +27,9 @@ export async function GET(request: NextRequest) {
     const onlyUpcoming = upcomingParam === "1" || upcomingParam === "true";
     const download = request.nextUrl.searchParams.get("download") === "1";
 
-    const { index } = await getResourceIndex();
-    const resources = index.query(parsed.data);
+    const resources = shouldUseRemoteResources()
+      ? await readRemoteResourcesForQuery(request.nextUrl.searchParams)
+      : (await getResourceIndex()).index.query(parsed.data);
     const calendarName = parsed.data.category
       ? `江财OFFER · ${parsed.data.category}日程`
       : "江财OFFER 校招与竞赛日程";

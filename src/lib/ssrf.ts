@@ -1,5 +1,7 @@
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import http from "node:http";
+import https from "node:https";
+import { isIP, type LookupFunction } from "node:net";
 
 const BLOCKED_EXACT_HOSTS = new Set([
   "localhost",
@@ -17,6 +19,12 @@ const BLOCKED_HOST_SUFFIXES = [
   ".localdomain",
 ];
 
+const CROSS_ORIGIN_STRIPPED_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "proxy-authorization",
+]);
+
 export class SsrfValidationError extends Error {
   constructor(
     message: string,
@@ -26,6 +34,12 @@ export class SsrfValidationError extends Error {
     this.name = "SsrfValidationError";
   }
 }
+
+export type SafeResolvedTarget = {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+};
 
 function parseIpv4Octets(hostname: string): [number, number, number, number] | null {
   const parts = hostname.split(".");
@@ -68,7 +82,6 @@ function expandIpv6Groups(raw: string): number[] | null {
   if (!cleaned || cleaned.includes("%")) return null;
 
   let ipv6Text = cleaned;
-  // Convert trailing embedded dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit groups.
   const lastColon = ipv6Text.lastIndexOf(":");
   if (lastColon !== -1 && ipv6Text.slice(lastColon + 1).includes(".")) {
     const v4 = parseIpv4Octets(ipv6Text.slice(lastColon + 1));
@@ -109,50 +122,36 @@ function ipv4FromTwoGroups(hi: number, lo: number): string {
   return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
+/**
+ * Strict IPv6 allowlist policy: only Global Unicast 2000::/3 is permitted,
+ * minus IANA reserved sub-blocks within 2000::/3 (Teredo, Benchmarking, ORCHID,
+ * Documentation, and 6to4 embedding non-public IPv4). All non-global ranges
+ * (including ::/128, ::1, ::ffff:0:0/96, ::ffff:0:0:0/96, 64:ff9b::/96,
+ * 4000::/2, fc00::/7, fe80::/10, ff00::/8) are unconditionally rejected.
+ */
 export function isPrivateOrReservedIpv6(hostname: string): boolean {
   const groups = expandIpv6Groups(hostname);
   if (!groups) return true;
 
-  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
-  const allZeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  const [g0, g1, g2] = groups;
 
-  // :: unspecified and ::1 loopback
-  if (allZeroPrefix && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
+  // Reject everything outside Global Unicast 2000::/3 (2000:: .. 3fff:ffff:...).
+  if ((g0 & 0xe000) !== 0x2000) {
     return true;
   }
-  // ::ffff:0:0/96 IPv4-mapped IPv6
-  if (allZeroPrefix && g5 === 0xffff) {
-    return isPrivateOrReservedIpv4(ipv4FromTwoGroups(g6, g7));
-  }
-  // ::ffff:0:0:0/96 IPv4-translated & ::/96 IPv4-compatible deprecated
-  if (allZeroPrefix && g5 === 0) {
-    return true;
-  }
-  // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64
-  if (g0 === 0x0064 && g1 === 0xff9b) {
-    return true;
-  }
-  // 100::/64 discard prefix
-  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) {
-    return true;
-  }
-  // 2001:0000::/32 Teredo, 2001:db8::/32 documentation, 2001:10::/28 & 2001:20::/28 ORCHID
-  if (
-    g0 === 0x2001 &&
-    (g1 === 0x0000 || g1 === 0x0db8 || (g1 >= 0x0010 && g1 <= 0x002f))
-  ) {
-    return true;
-  }
+
+  // 2001:0000::/32 Teredo
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  // 2001:0002::/48 Benchmarking (RFC 5180)
+  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return true;
+  // 2001:0010::/28 & 2001:0020::/28 ORCHID / ORCHIDv2
+  if (g0 === 0x2001 && g1 >= 0x0010 && g1 <= 0x002f) return true;
+  // 2001:0db8::/32 Documentation
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
   // 2002::/16 6to4 (embeds IPv4 in groups 1 and 2)
   if (g0 === 0x2002) {
     return isPrivateOrReservedIpv4(ipv4FromTwoGroups(g1, g2));
   }
-  // fc00::/7 Unique Local Address (fc00..fdff)
-  if ((g0 & 0xfe00) === 0xfc00) return true;
-  // fe80::/10 Link-local & fec0::/10 deprecated site-local
-  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
-  // ff00::/8 Multicast
-  if ((g0 & 0xff00) === 0xff00) return true;
 
   return false;
 }
@@ -230,8 +229,6 @@ export function validatePublicHttpUrl(rawUrl: string): URL {
     return parsed;
   }
 
-  // Reject single-label intranet hostnames without a public TLD dot (e.g. http://redis:6379)
-  // and numeric shorthand hosts that failed IP detection.
   if (!host.includes(".") || /^\d+$/.test(host)) {
     throw new SsrfValidationError(
       "请填写带公网域名的可访问链接。",
@@ -260,15 +257,20 @@ const defaultDnsLookup: DnsLookupFn = async (hostname) => {
   return results.map((entry) => ({ address: entry.address, family: entry.family }));
 };
 
+/**
+ * Validates URL syntax and resolves DNS once, verifying every returned IP is public
+ * and returning the pinned (address, family) pair for connection-layer binding.
+ */
 export async function assertSafePublicUrl(
   rawUrl: string,
   dnsLookup: DnsLookupFn = defaultDnsLookup,
-): Promise<URL> {
+): Promise<SafeResolvedTarget> {
   const parsed = validatePublicHttpUrl(rawUrl);
   const host = normalizeHost(parsed.hostname);
 
-  if (isIP(host)) {
-    return parsed;
+  const literalFamily = isIP(host);
+  if (literalFamily === 4 || literalFamily === 6) {
+    return { url: parsed, address: host, family: literalFamily };
   }
 
   let addresses: Array<{ address: string; family: number }>;
@@ -291,8 +293,156 @@ export async function assertSafePublicUrl(
     }
   }
 
-  return parsed;
+  const first = addresses[0]!;
+  const family = first.family === 6 || isIP(first.address) === 6 ? 6 : 4;
+  return { url: parsed, address: first.address, family };
 }
+
+/**
+ * Creates a Node socket lookup hook pinned to the single verified (address, family)
+ * so the transport never triggers a second OS DNS query (eliminating TOCTOU DNS rebinding).
+ */
+export function createPinnedLookup(address: string, family: 4 | 6): LookupFunction {
+  return ((_hostname: string, options: unknown, callback?: unknown) => {
+    const cb = (typeof options === "function" ? options : callback) as (
+      err: NodeJS.ErrnoException | null,
+      addr: string | Array<{ address: string; family: number }>,
+      fam?: number,
+    ) => void;
+    if (options && typeof options === "object" && "all" in options && options.all) {
+      cb(null, [{ address, family }]);
+      return;
+    }
+    cb(null, address, family);
+  }) as LookupFunction;
+}
+
+function sanitizeHeadersForHop(
+  headers: Record<string, string> | undefined,
+  sameOrigin: boolean,
+): Record<string, string> {
+  if (!headers) return {};
+  if (sameOrigin) return { ...headers };
+  const cleaned: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (!CROSS_ORIGIN_STRIPPED_HEADERS.has(key.toLowerCase())) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
+}
+
+export type PinnedHopResponse = {
+  status: number;
+  location: string | null;
+  contentType: string;
+  body: string;
+};
+
+export type PinnedTransportFn = (params: {
+  target: SafeResolvedTarget;
+  headers: Record<string, string>;
+  maxBytes: number;
+  signal: AbortSignal;
+}) => Promise<PinnedHopResponse>;
+
+const defaultPinnedTransport: PinnedTransportFn = ({
+  target,
+  headers,
+  maxBytes,
+  signal,
+}) => {
+  return new Promise<PinnedHopResponse>((resolve, reject) => {
+    const { url, address, family } = target;
+    const isHttps = url.protocol === "https:";
+    const hostWithoutBrackets = normalizeHost(url.hostname);
+    const transport = isHttps ? https : http;
+    const requestOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: hostWithoutBrackets,
+      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname || "/"}${url.search}`,
+      method: "GET",
+      headers: {
+        Host: url.host,
+        ...headers,
+      },
+      agent: false,
+      signal,
+      lookup: createPinnedLookup(address, family),
+      ...(isHttps && isIP(hostWithoutBrackets) === 0
+        ? { servername: hostWithoutBrackets }
+        : {}),
+    };
+
+    const req = transport.request(requestOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      const locationHeader = res.headers.location;
+      const location = Array.isArray(locationHeader)
+        ? (locationHeader[0] ?? null)
+        : (locationHeader ?? null);
+      const contentTypeHeader = res.headers["content-type"];
+      const contentType = Array.isArray(contentTypeHeader)
+        ? contentTypeHeader.join(", ")
+        : (contentTypeHeader ?? "");
+
+      if (status >= 300 && status < 400) {
+        res.resume();
+        res.destroy();
+        resolve({ status, location, contentType, body: "" });
+        return;
+      }
+
+      const declaredLength = Number(res.headers["content-length"] ?? "0");
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        res.destroy();
+        reject(
+          new SsrfValidationError("目标页面体积超过安全上限。", "response_too_large"),
+        );
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let settled = false;
+
+      res.on("data", (chunk: Buffer | string) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > maxBytes) {
+          settled = true;
+          res.destroy();
+          reject(
+            new SsrfValidationError("目标页面体积超过安全上限。", "response_too_large"),
+          );
+          return;
+        }
+        chunks.push(buf);
+      });
+
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve({
+          status,
+          location,
+          contentType,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+
+      res.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+    });
+
+    req.on("error", reject);
+    req.end();
+  });
+};
 
 export type SafeFetchOptions = {
   timeoutMs?: number;
@@ -300,6 +450,7 @@ export type SafeFetchOptions = {
   maxRedirects?: number;
   headers?: Record<string, string>;
   fetchImpl?: typeof fetch;
+  transport?: PinnedTransportFn;
   dnsLookup?: DnsLookupFn;
 };
 
@@ -317,40 +468,81 @@ export async function safeFetchPublicUrl(
   const timeoutMs = options.timeoutMs ?? 5000;
   const maxBytes = options.maxBytes ?? 256 * 1024;
   const maxRedirects = options.maxRedirects ?? 3;
-  const fetchImpl = options.fetchImpl ?? fetch;
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup;
+  // Single shared timeout budget across all redirect hops.
+  const totalSignal = AbortSignal.timeout(timeoutMs);
 
   let currentUrl = rawUrl;
+  let initialOrigin: string | null = null;
 
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
-    const validated = await assertSafePublicUrl(currentUrl, dnsLookup);
-    const response = await fetchImpl(validated.toString(), {
-      method: "GET",
-      redirect: "manual",
-      headers: options.headers,
-      signal: AbortSignal.timeout(timeoutMs),
+    const resolved = await assertSafePublicUrl(currentUrl, dnsLookup);
+    if (initialOrigin === null) {
+      initialOrigin = resolved.url.origin;
+    }
+
+    const hopHeaders = sanitizeHeadersForHop(
+      options.headers,
+      resolved.url.origin === initialOrigin,
+    );
+
+    if (options.fetchImpl) {
+      const response = await options.fetchImpl(resolved.url.toString(), {
+        method: "GET",
+        redirect: "manual",
+        headers: hopHeaders,
+        signal: totalSignal,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => undefined);
+        if (!location || hop === maxRedirects) {
+          throw new SsrfValidationError(
+            "链接重定向次数过多或目标无效。",
+            "redirect_limit",
+          );
+        }
+        currentUrl = new URL(location, resolved.url).toString();
+        continue;
+      }
+
+      const declaredLength = Number(response.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new SsrfValidationError("目标页面体积超过安全上限。", "response_too_large");
+      }
+
+      const body = await readResponseBodyBounded(response, maxBytes);
+      return {
+        url: resolved.url.toString(),
+        status: response.status,
+        contentType: response.headers.get("content-type") ?? "",
+        body,
+      };
+    }
+
+    const transport = options.transport ?? defaultPinnedTransport;
+    const hopResponse = await transport({
+      target: resolved,
+      headers: hopHeaders,
+      maxBytes,
+      signal: totalSignal,
     });
 
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get("location");
-      if (!location || hop === maxRedirects) {
+    if (hopResponse.status >= 300 && hopResponse.status < 400) {
+      if (!hopResponse.location || hop === maxRedirects) {
         throw new SsrfValidationError("链接重定向次数过多或目标无效。", "redirect_limit");
       }
-      currentUrl = new URL(location, validated).toString();
+      currentUrl = new URL(hopResponse.location, resolved.url).toString();
       continue;
     }
 
-    const declaredLength = Number(response.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      throw new SsrfValidationError("目标页面体积超过安全上限。", "response_too_large");
-    }
-
-    const body = await readResponseBodyBounded(response, maxBytes);
     return {
-      url: validated.toString(),
-      status: response.status,
-      contentType: response.headers.get("content-type") ?? "",
-      body,
+      url: resolved.url.toString(),
+      status: hopResponse.status,
+      contentType: hopResponse.contentType,
+      body: hopResponse.body,
     };
   }
 

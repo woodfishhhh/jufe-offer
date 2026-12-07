@@ -146,6 +146,11 @@ export function buildResourcesIcs(
       `直达链接：${resource.url}`,
     ].filter(Boolean);
 
+    const alarmTrigger = deadlineDate ? "TRIGGER;RELATED=END:-P1D" : "TRIGGER:-P1D";
+    const alarmText = deadlineDate
+      ? `提醒：${resource.title} 即将截止`
+      : `提醒：${resource.title} 即将开始`;
+
     const safeUid = resource.id.replace(/[^A-Za-z0-9._-]/g, "_");
     lines.push(
       "BEGIN:VEVENT",
@@ -158,9 +163,9 @@ export function buildResourcesIcs(
       `CATEGORIES:${escapeIcsText(resource.category)}`,
       `URL:${resource.url.replace(/[\r\n]/g, "")}`,
       "BEGIN:VALARM",
-      "TRIGGER:-P1D",
+      alarmTrigger,
       "ACTION:DISPLAY",
-      `DESCRIPTION:${escapeIcsText(`提醒：${resource.title} 即将截止`)}`,
+      `DESCRIPTION:${escapeIcsText(alarmText)}`,
       "END:VALARM",
       "END:VEVENT",
     );

@@ -246,7 +246,8 @@ async function ingestCandidateOnce(
 }
 
 export async function ingestCandidate(input: CandidateIngestInput) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const maxAttempts = 6;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const result = await ingestCandidateOnce(input);
       if (result.action === "published") {
@@ -254,11 +255,13 @@ export async function ingestCandidate(input: CandidateIngestInput) {
       }
       return result;
     } catch (error) {
+      const isUniqueRace =
+        error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
       if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === "P2002" &&
-        attempt === 0
+        (isUniqueRace || isRetryableTransactionError(error)) &&
+        attempt + 1 < maxAttempts
       ) {
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
         continue;
       }
       throw error;

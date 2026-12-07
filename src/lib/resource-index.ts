@@ -288,9 +288,15 @@ export function createResourceIndex(
   };
 }
 
+const DEFAULT_CACHE_TTL_MS = 60_000;
+const DATA_VERSION_CHECK_INTERVAL_MS = 2_000;
+
 type IndexStoreState = {
   generation: number;
   cachedIndex: ResourceSearchIndex | null;
+  loadedAtMs: number;
+  lastVersionCheckMs: number;
+  sqliteDataVersion: number | null;
   inFlight: { generation: number; promise: Promise<ResourceSearchIndex> } | null;
 };
 
@@ -303,10 +309,27 @@ function getStoreState(): IndexStoreState {
     globalForResourceIndex.__jufeResourceIndexState = {
       generation: 0,
       cachedIndex: null,
+      loadedAtMs: 0,
+      lastVersionCheckMs: 0,
+      sqliteDataVersion: null,
       inFlight: null,
     };
   }
   return globalForResourceIndex.__jufeResourceIndexState;
+}
+
+async function readSqliteDataVersion(): Promise<number | null> {
+  try {
+    const rows =
+      await prisma.$queryRawUnsafe<Array<{ data_version?: number | bigint }>>(
+        "PRAGMA data_version",
+      );
+    const raw = rows[0]?.data_version;
+    if (typeof raw === "bigint") return Number(raw);
+    return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -318,16 +341,47 @@ export function invalidateResourceIndex(): void {
   const state = getStoreState();
   state.generation += 1;
   state.cachedIndex = null;
+  state.loadedAtMs = 0;
+  state.lastVersionCheckMs = 0;
+  state.sqliteDataVersion = null;
   state.inFlight = null;
 }
 
-export async function getResourceIndex(): Promise<{
+export async function getResourceIndex(options?: {
+  ttlMs?: number;
+  forceVersionCheck?: boolean;
+}): Promise<{
   index: ResourceSearchIndex;
   cacheHit: boolean;
 }> {
   const state = getStoreState();
+  const now = Date.now();
+  const ttlMs = options?.ttlMs ?? DEFAULT_CACHE_TTL_MS;
+
   if (state.cachedIndex) {
-    return { index: state.cachedIndex, cacheHit: true };
+    const ttlExpired = now - state.loadedAtMs >= ttlMs;
+    if (!ttlExpired) {
+      const shouldCheckVersion =
+        options?.forceVersionCheck ||
+        now - state.lastVersionCheckMs >= DATA_VERSION_CHECK_INTERVAL_MS;
+
+      if (!shouldCheckVersion) {
+        return { index: state.cachedIndex, cacheHit: true };
+      }
+
+      const currentVersion = await readSqliteDataVersion();
+      state.lastVersionCheckMs = now;
+      if (
+        currentVersion === null ||
+        state.sqliteDataVersion === null ||
+        currentVersion === state.sqliteDataVersion
+      ) {
+        return { index: state.cachedIndex, cacheHit: true };
+      }
+    }
+
+    // TTL expired or external process wrote to SQLite (PRAGMA data_version changed).
+    invalidateResourceIndex();
   }
 
   if (state.inFlight && state.inFlight.generation === state.generation) {
@@ -336,15 +390,21 @@ export async function getResourceIndex(): Promise<{
   }
 
   const loadGeneration = state.generation;
-  const promise = prisma.resource
-    .findMany({
+  const promise = Promise.all([
+    readSqliteDataVersion(),
+    prisma.resource.findMany({
       include: { repositoryProfile: true },
       orderBy: [{ createdAt: "desc" }],
-    })
-    .then((rows) => {
+    }),
+  ])
+    .then(([dataVersion, rows]) => {
       const built = createResourceIndex(rows.map(toResourceDto));
+      const finishedAt = Date.now();
       if (state.generation === loadGeneration) {
         state.cachedIndex = built;
+        state.loadedAtMs = finishedAt;
+        state.lastVersionCheckMs = finishedAt;
+        state.sqliteDataVersion = dataVersion;
       }
       if (state.inFlight?.generation === loadGeneration) {
         state.inFlight = null;

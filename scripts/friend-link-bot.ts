@@ -8,7 +8,12 @@ import { promisify } from "node:util";
 
 import { chromium } from "playwright";
 
-import { validatePublicHttpUrl } from "../src/lib/ssrf";
+import {
+  assertSafePublicUrl,
+  safeFetchPublicUrl,
+  validatePublicHttpUrl,
+  type DnsLookupFn,
+} from "../src/lib/ssrf";
 import { normalizeTags } from "../src/lib/tags";
 import {
   syncCampusProjectSubmission,
@@ -580,24 +585,45 @@ function normalizeComparableUrl(value: string) {
   }
 }
 
+export async function isAllowedBrowserRequestUrl(
+  rawUrl: string,
+  dnsLookup?: DnsLookupFn,
+): Promise<boolean> {
+  if (
+    rawUrl === "about:blank" ||
+    rawUrl.startsWith("data:") ||
+    rawUrl.startsWith("blob:")
+  ) {
+    return true;
+  }
+  try {
+    await assertSafePublicUrl(rawUrl, dnsLookup);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchPageText(url: string) {
-  const response = await fetch(url, {
+  const result = await safeFetchPublicUrl(url, {
     headers: {
       accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "user-agent": USER_AGENT,
     },
-    redirect: "follow",
-    signal: AbortSignal.timeout(15_000),
+    timeoutMs: 15_000,
+    maxBytes: 1024 * 1024,
+    maxRedirects: 5,
   });
 
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${url}`);
+  if (result.status < 200 || result.status >= 400) {
+    throw new Error(`HTTP ${result.status} from ${url}`);
   }
 
-  return response.text();
+  return result.body;
 }
 
 async function renderPageWithBrowser(url: string) {
+  await assertSafePublicUrl(url);
   const executablePath = process.env.PLAYWRIGHT_BOT_EXECUTABLE_PATH?.trim();
   const browser = await chromium.launch({
     ...(executablePath ? { executablePath } : {}),
@@ -610,6 +636,14 @@ async function renderPageWithBrowser(url: string) {
       userAgent: USER_AGENT,
       viewport: { height: 900, width: 1280 },
     });
+    await context.route("**/*", async (route) => {
+      const allowed = await isAllowedBrowserRequestUrl(route.request().url());
+      if (!allowed) {
+        await route.abort("blockedbyclient");
+        return;
+      }
+      await route.continue();
+    });
     const page = await context.newPage();
     const response = await page.goto(url, {
       timeout: 15_000,
@@ -619,6 +653,7 @@ async function renderPageWithBrowser(url: string) {
     if (!response || response.status() >= 400) {
       throw new Error(`Rendered page returned an unusable response for ${url}`);
     }
+    await assertSafePublicUrl(page.url());
 
     await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => undefined);
     await page.waitForTimeout(750);

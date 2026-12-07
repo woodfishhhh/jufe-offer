@@ -148,4 +148,45 @@ describe("Invariant proofs against real SQLite database", () => {
       extractLinkMetadata("http://169.254.169.254/latest/meta-data/"),
     ).rejects.toThrow(SsrfValidationError);
   });
+
+  it("P1-3: detects external SQLite writes via PRAGMA data_version and bounded TTL without stale cache", async () => {
+    const { PrismaClient } = await import("@prisma/client");
+    const { getResourceIndex, invalidateResourceIndex } =
+      await import("@/lib/resource-index");
+
+    invalidateResourceIndex();
+    const warm = await getResourceIndex();
+    expect(warm.cacheHit).toBe(false);
+    expect(warm.index.query({ q: "外部进程同步测试" })).toHaveLength(0);
+
+    // Hot path hit within check window
+    const hotHit = await getResourceIndex();
+    expect(hotHit.cacheHit).toBe(true);
+
+    // Simulate an external CLI process (like sync:campus-projects) writing via a separate connection
+    const externalClient = new PrismaClient({ datasources: { db: { url: dbUrl } } });
+    try {
+      await externalClient.resource.create({
+        data: {
+          title: "外部进程同步测试项目",
+          description: "验证跨进程写 SQLite 后 PRAGMA data_version 自动失效缓存",
+          url: "https://example.org/external-sync-check",
+          category: "校内开源项目",
+          tags: JSON.stringify(["开源", "同步"]),
+          isFeatured: false,
+        },
+      });
+    } finally {
+      await externalClient.$disconnect();
+    }
+
+    // Next version-checked read automatically detects PRAGMA data_version bump and rebuilds index!
+    const refreshed = await getResourceIndex({ forceVersionCheck: true });
+    expect(refreshed.cacheHit).toBe(false);
+    expect(refreshed.index.query({ q: "外部进程同步测试" })).toHaveLength(1);
+
+    // Bounded TTL expiry also refreshes automatically.
+    const ttlRefreshed = await getResourceIndex({ ttlMs: 0 });
+    expect(ttlRefreshed.cacheHit).toBe(false);
+  });
 });

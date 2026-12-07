@@ -64,6 +64,21 @@ function toTimestampMs(value: string | Date | null | undefined): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
 /**
  * Parses a date or datetime string as Asia/Shanghai wall-clock time unless an explicit
  * timezone offset is already present. Date-only deadlines map to 23:59:59+08:00 so they
@@ -75,6 +90,17 @@ export function parseShanghaiDateTimeInput(
 ): string | null {
   const trimmed = value.trim();
   if (!trimmed) return null;
+
+  // Reject overflowed calendar dates such as 2026-02-30 (both naive and with explicit offsets).
+  const datePrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
+  if (datePrefix) {
+    const year = Number(datePrefix[1]);
+    const month = Number(datePrefix[2]);
+    const day = Number(datePrefix[3]);
+    if (!isValidCalendarDate(year, month, day)) {
+      return null;
+    }
+  }
 
   let candidate = trimmed;
   if (DATE_ONLY_PATTERN.test(trimmed)) {
@@ -91,19 +117,6 @@ export function parseShanghaiDateTimeInput(
   const parsed = new Date(candidate);
   if (Number.isNaN(parsed.getTime())) {
     return null;
-  }
-
-  // Reject overflowed calendar dates such as 2026-02-30 that JS Date silently rolls over.
-  const datePrefix = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (datePrefix && !EXPLICIT_OFFSET_PATTERN.test(trimmed)) {
-    const parts = readShanghaiParts(parsed);
-    if (
-      parts.year !== datePrefix[1] ||
-      parts.month !== datePrefix[2] ||
-      parts.day !== datePrefix[3]
-    ) {
-      return null;
-    }
   }
 
   return parsed.toISOString();

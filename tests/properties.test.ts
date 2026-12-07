@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { CATEGORY_VALUES } from "@/data/categories";
@@ -10,16 +11,20 @@ import {
   parseShanghaiDateTimeInput,
 } from "@/lib/deadline";
 import { buildResourcesIcs, escapeIcsText, foldIcsLine } from "@/lib/ics";
+import { extractLinkMetadata } from "@/lib/link-metadata";
+import { consumeRateLimit, getRateLimitBucketCount } from "@/lib/rate-limit";
 import { createResourceIndex, type ResourceQueryOptions } from "@/lib/resource-index";
 import type { ResourceDto } from "@/lib/resources";
 import {
   assertSafePublicUrl,
+  createPinnedLookup,
   isPrivateOrReservedIp,
   safeFetchPublicUrl,
   SsrfValidationError,
   validatePublicHttpUrl,
 } from "@/lib/ssrf";
 import { normalizeTags, parseTags, stringifyTags } from "@/lib/tags";
+import { isAllowedBrowserRequestUrl } from "../scripts/friend-link-bot";
 
 const arbTag = fc.string({
   unit: fc.constantFrom(
@@ -282,6 +287,27 @@ describe("Property 3: RFC 5545 .ics escaping and 75-octet UTF-8 folding", () => 
       { numRuns: 150 },
     );
   });
+
+  it("uses TRIGGER;RELATED=END:-P1D when deadlineAt is present even if startsAt is earlier", () => {
+    const ics = buildResourcesIcs([
+      {
+        id: "ddl-alarm-test",
+        title: "2026 春招网申",
+        description: "同时包含开始和截止时间",
+        url: "https://example.com/spring",
+        category: "实习与校招",
+        tags: ["校招"],
+        isFeatured: true,
+        origin: "MANUAL",
+        startsAt: "2026-09-01T00:00:00.000Z",
+        deadlineAt: "2026-10-01T15:59:59.000Z",
+        createdAt: "2026-08-20T00:00:00.000Z",
+        updatedAt: "2026-08-20T00:00:00.000Z",
+        repository: null,
+      },
+    ]);
+    expect(ics).toContain("TRIGGER;RELATED=END:-P1D\r\n");
+  });
 });
 
 describe("Property 4: SSRF URL & IP closure", () => {
@@ -376,6 +402,10 @@ describe("Property 4: SSRF URL & IP closure", () => {
       "http://[fd12:3456::1]/",
       "http://[::ffff:169.254.169.254]/",
       "http://[::ffff:7f00:1]/",
+      "http://[::ffff:0:127.0.0.1]/",
+      "http://[::ffff:0:169.254.169.254]/",
+      "http://[2001:2::1]/",
+      "http://[4000::1]/",
       "http://2130706433/",
       "http://0x7f000001/",
       "http://redis:6379/",
@@ -387,6 +417,20 @@ describe("Property 4: SSRF URL & IP closure", () => {
       );
     }
 
+    // Property: ANY IPv6 outside Global Unicast 2000::/3 is strictly rejected.
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 0xffff }).filter((g0) => (g0 & 0xe000) !== 0x2000),
+        fc.integer({ min: 0, max: 0xffff }),
+        fc.integer({ min: 1, max: 0xffff }),
+        (g0, g1, g7) => {
+          const ip = `${g0.toString(16)}:${g1.toString(16)}::${g7.toString(16)}`;
+          expect(isPrivateOrReservedIp(ip)).toBe(true);
+        },
+      ),
+      { numRuns: 200 },
+    );
+
     expect(
       validatePublicHttpUrl("https://github.com/woodfishhhh/jufe-offer").hostname,
     ).toBe("github.com");
@@ -394,23 +438,171 @@ describe("Property 4: SSRF URL & IP closure", () => {
     expect(isPrivateOrReservedIp("2606:4700:4700::1111")).toBe(false);
   });
 
-  it("blocks DNS rebinding to private IPs and redirects to metadata endpoints", async () => {
+  it("pins connection lookup to the single verified IP (anti-TOCTOU DNS rebinding) and strips cross-origin auth headers", async () => {
     await expect(
       assertSafePublicUrl("https://rebind.example.com/", async () => [
         { address: "127.0.0.1", family: 4 },
       ]),
     ).rejects.toThrow(SsrfValidationError);
 
+    // P0-1: TTL=0 DNS rebinding simulation — call 1 returns public IP, call 2 would return 127.0.0.1.
+    let dnsCalls = 0;
+    const pinnedTargets: Array<{ address: string; family: 4 | 6 }> = [];
+    const seenHeaders: Array<Record<string, string>> = [];
+
+    const result = await safeFetchPublicUrl("https://origin-a.example.com/start", {
+      headers: {
+        Authorization: "Bearer super-secret",
+        Cookie: "session=abc",
+        Accept: "text/html",
+      },
+      dnsLookup: async (host) => {
+        dnsCalls += 1;
+        if (host === "origin-a.example.com") {
+          return dnsCalls === 1
+            ? [{ address: "93.184.216.34", family: 4 }]
+            : [{ address: "127.0.0.1", family: 4 }];
+        }
+        return [{ address: "93.184.216.35", family: 4 }];
+      },
+      transport: async ({ target, headers }) => {
+        pinnedTargets.push({ address: target.address, family: target.family });
+        seenHeaders.push(headers);
+        if (target.url.hostname === "origin-a.example.com") {
+          return {
+            status: 302,
+            location: "https://origin-b.example.com/final",
+            contentType: "",
+            body: "",
+          };
+        }
+        return {
+          status: 200,
+          location: null,
+          contentType: "text/html",
+          body: "<title>OK</title>",
+        };
+      },
+    });
+
+    expect(result.status).toBe(200);
+    expect(dnsCalls).toBe(2); // Exactly once per hop, never re-queried on connect!
+    expect(pinnedTargets).toEqual([
+      { address: "93.184.216.34", family: 4 },
+      { address: "93.184.216.35", family: 4 },
+    ]);
+    // Hop 1 keeps same-origin headers; hop 2 (cross-origin) strips Authorization & Cookie.
+    expect(seenHeaders[0]?.Authorization).toBe("Bearer super-secret");
+    expect(seenHeaders[1]?.Authorization).toBeUndefined();
+    expect(seenHeaders[1]?.Cookie).toBeUndefined();
+    expect(seenHeaders[1]?.Accept).toBe("text/html");
+
+    // Verify createPinnedLookup always returns the pinned address regardless of hostname.
+    const pinnedLookup = createPinnedLookup("93.184.216.34", 4);
+    await new Promise<void>((resolve, reject) => {
+      pinnedLookup("rebind.attacker.example", { all: true }, (err, list) => {
+        if (err) return reject(err);
+        expect(list).toEqual([{ address: "93.184.216.34", family: 4 }]);
+        resolve();
+      });
+    });
+
+    // Verify fetchImpl path cancels response body on 3xx redirect and blocks metadata target.
+    let cancelled = false;
     await expect(
       safeFetchPublicUrl("https://public.example.com/start", {
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         fetchImpl: async () =>
-          new Response(null, {
-            status: 302,
-            headers: { location: "http://169.254.169.254/latest/meta-data/" },
-          }),
+          new Response(
+            new ReadableStream({
+              cancel() {
+                cancelled = true;
+              },
+            }),
+            {
+              status: 302,
+              headers: { location: "http://169.254.169.254/latest/meta-data/" },
+            },
+          ),
       }),
     ).rejects.toThrow(SsrfValidationError);
+    expect(cancelled).toBe(true);
+
+    // P0-3: Friend-link bot Playwright route guard blocks private & DNS-rebound URLs.
+    expect(
+      await isAllowedBrowserRequestUrl("http://169.254.169.254/latest/meta-data/"),
+    ).toBe(false);
+    expect(await isAllowedBrowserRequestUrl("http://[::ffff:0:127.0.0.1]/")).toBe(false);
+    expect(
+      await isAllowedBrowserRequestUrl("https://rebind.example.com/", async () => [
+        { address: "127.0.0.1", family: 4 },
+      ]),
+    ).toBe(false);
+    expect(
+      await isAllowedBrowserRequestUrl("https://public.example.com/", async () => [
+        { address: "93.184.216.34", family: 4 },
+      ]),
+    ).toBe(true);
+  });
+
+  it("P0-2/P2-1/P1-2: HTML metadata parser is O(N) (<20ms on 64KB adversarial ReDoS), keeps apostrophes, avoids double-decoding, and never sends GITHUB_TOKEN", async () => {
+    const evilHtml = '<meta property="og:title" '.repeat(2500);
+    const t0 = performance.now();
+    const evilResult = await extractLinkMetadata("https://example.com/redos", {
+      safeFetch: async (url) => ({
+        url,
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: evilHtml,
+      }),
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(20);
+    expect(evilResult.title).toBe("example.com");
+
+    // P2-1: apostrophe inside double quotes & single-pass entity decoding.
+    const edgeResult = await extractLinkMetadata("https://example.com/guide", {
+      safeFetch: async (url) => ({
+        url,
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: `<html><head><title>A &amp;lt;b&amp;gt; B</title><meta name="description" content="Woodfish's campus guide" /></head></html>`,
+      }),
+    });
+    expect(edgeResult.title).toBe("A &lt;b&gt; B");
+    expect(edgeResult.description).toBe("Woodfish's campus guide");
+
+    // P1-2: Privileged GITHUB_TOKEN must NOT be forwarded by extractLinkMetadata.
+    const prevToken = process.env.GITHUB_TOKEN;
+    const prevPublicToken = process.env.GITHUB_PUBLIC_METADATA_TOKEN;
+    process.env.GITHUB_TOKEN = "ghp_privileged_secret_should_never_leak";
+    delete process.env.GITHUB_PUBLIC_METADATA_TOKEN;
+    try {
+      let forwardedAuth: string | undefined;
+      await extractLinkMetadata("https://github.com/woodfishhhh/jufe-offer", {
+        safeFetch: async (url, opts) => {
+          forwardedAuth = opts?.headers?.Authorization;
+          return {
+            url,
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ name: "jufe-offer", description: "test" }),
+          };
+        },
+      });
+      expect(forwardedAuth).toBeUndefined();
+    } finally {
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+      if (prevPublicToken === undefined) delete process.env.GITHUB_PUBLIC_METADATA_TOKEN;
+      else process.env.GITHUB_PUBLIC_METADATA_TOKEN = prevPublicToken;
+    }
+
+    // P1-2: Rate limiter enforces bounded bucket map capacity under IP flood.
+    for (let i = 0; i < 2300; i += 1) {
+      consumeRateLimit(`flood-test:${i}`, { maxAttempts: 5, windowMs: 60_000 });
+    }
+    expect(getRateLimitBucketCount()).toBeLessThanOrEqual(2048);
   });
 });
 
@@ -435,6 +627,16 @@ describe("Property 5: DDL Asia/Shanghai 23:59 boundary & time range invariants",
     const nextDay = new Date("2026-10-02T00:00:00+08:00");
     expect(isPastDeadline(deadlineIso!, nextDay)).toBe(true);
     expect(getDeadlineStatus(deadlineIso!, nextDay).urgency).toBe("expired");
+
+    // P2-3: Overflowed calendar dates must be rejected even with explicit timezone offsets.
+    expect(parseShanghaiDateTimeInput("2026-02-30", "deadline")).toBeNull();
+    expect(
+      parseShanghaiDateTimeInput("2026-02-30T23:59:59+08:00", "deadline"),
+    ).toBeNull();
+    expect(parseShanghaiDateTimeInput("2026-04-31T12:00:00Z", "start")).toBeNull();
+    expect(parseShanghaiDateTimeInput("2024-02-29T23:59:59+08:00", "deadline")).toBe(
+      "2024-02-29T15:59:59.000Z",
+    );
   });
 
   it("round-trips Shanghai wall-clock datetime-local values across arbitrary dates", () => {
