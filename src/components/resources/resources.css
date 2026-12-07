@@ -1,0 +1,78 @@
+/* Resources board layout & responsive toolbar. */
+.resource-auto-load {
+  display: flex;
+  justify-content: center;
+  padding: 0.5rem 0 3rem;
+}
+
+.resource-auto-load button {
+  gap: 0.15rem;
+  flex-direction: column;
+}
+
+.resource-auto-load--complete {
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+@media (max-width: 1023px) {
+  .resource-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 24;
+    background: rgb(255 255 255 / 0.94);
+    box-shadow: 0 14px 36px -32px rgb(0 0 0 / 0.72);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+    backdrop-filter: blur(18px) saturate(160%);
+  }
+}
+
+@media (max-width: 767px) {
+  .resource-page {
+    padding-bottom: 0.75rem;
+  }
+
+  .resource-toolbar__controls > :first-child {
+    min-width: calc(100% - 9rem);
+  }
+
+  .resource-feed-list {
+    margin-top: 0.85rem;
+    border-radius: 1.25rem;
+  }
+
+  .resource-feed-card {
+    gap: 0.85rem;
+    padding: 1.1rem;
+  }
+
+  .resource-feed-card h2 {
+    font-size: 1.08rem;
+    line-height: 1.22;
+  }
+
+  .resource-feed-card p {
+    line-height: 1.65;
+  }
+
+  .resource-feed-card > :last-child {
+    min-height: 2.75rem;
+  }
+
+  .resource-auto-load {
+    padding-bottom: 2rem;
+  }
+
+  .resource-auto-load button {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .resource-toolbar {
+    background: #fff;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

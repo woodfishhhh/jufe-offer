@@ -1,5 +1,6 @@
 "use client";
 
+import "./nav-playground.css";
 import Link from "next/link";
 import { useState, type ReactNode } from "react";
 import { FluidNav } from "@/components/fluid-nav";

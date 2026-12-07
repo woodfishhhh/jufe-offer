@@ -1,5 +1,6 @@
 "use client";
 
+import "./community-stage.css";
 import { useEffect, useRef, useState, type ComponentType, type RefObject } from "react";
 import { ArrowUpRight, Copy } from "lucide-react";
 import { FlowingWaves } from "@/components/flowing-waves";

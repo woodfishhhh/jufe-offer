@@ -1,3 +1,4 @@
+import "../friends.css";
 import { FriendOrbit } from "@/components/friend-orbit";
 import { friends } from "@/data/friends";
 import { site } from "@/data/site";

@@ -1,3 +1,4 @@
+import "./campus-projects.css";
 import Link from "next/link";
 import { ArrowUpRight, Github, GitPullRequest, Users } from "lucide-react";
 import { ResponsiveCampusProjectsWall } from "@/components/home/responsive-campus-projects-wall";

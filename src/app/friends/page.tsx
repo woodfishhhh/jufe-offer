@@ -1,3 +1,4 @@
+import "./friends.css";
 import { FriendDirectory } from "@/components/friend-directory";
 import { FriendsSurface } from "@/components/friends-surface";
 import { friends } from "@/data/friends";
