@@ -1,12 +1,26 @@
 "use client";
 
+import "./career-roadmap.css";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { ArrowUpRight } from "lucide-react";
-import { useState } from "react";
+import { ArrowUpRight, Compass, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import { OptionWheel } from "@/components/option-wheel";
-import { CareerTechStackMatter } from "@/components/home/career-tech-stack-matter";
 import { CAREER_TECHNOLOGY_STACKS } from "@/data/career-technologies";
+import type { ResourceDto } from "@/lib/resources";
+import {
+  buildRoadmapResourcesHref,
+  techStackToSearchQuery,
+} from "@/lib/tech-resource-match";
+
+const LazyCareerTechStackMatter = dynamic(
+  () =>
+    import("@/components/home/career-tech-stack-matter").then(
+      (module) => module.CareerTechStackMatter,
+    ),
+  { ssr: false },
+);
 
 const careerPaths = [
   {
@@ -393,10 +407,45 @@ const roadmapSlugs = [
 
 export function CareerRoadmapPanel() {
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedTech, setSelectedTech] = useState<string | null>(null);
+  const [matchState, setMatchState] = useState<{
+    tech: string;
+    items: ResourceDto[];
+  } | null>(null);
   const reduceMotion = useReducedMotion();
   const selected = careerPaths[selectedIndex];
   const technologies = CAREER_TECHNOLOGY_STACKS[selectedIndex];
   const roadmapUrl = `https://roadmap.sh/${roadmapSlugs[selectedIndex]}`;
+  const loadingMatches = Boolean(selectedTech && matchState?.tech !== selectedTech);
+  const matchedResources =
+    selectedTech && matchState?.tech === selectedTech ? matchState.items : [];
+
+  useEffect(() => {
+    if (!selectedTech) return;
+
+    let cancelled = false;
+    const targetTech = selectedTech;
+    const query = techStackToSearchQuery(targetTech);
+    fetch(`/api/resources?q=${encodeURIComponent(query)}`)
+      .then((res) => (res.ok ? res.json() : { data: [] }))
+      .then((payload: { data?: ResourceDto[] }) => {
+        if (!cancelled) {
+          setMatchState({
+            tech: targetTech,
+            items: (payload.data ?? []).slice(0, 3),
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMatchState({ tech: targetTech, items: [] });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTech]);
 
   return (
     <section className="career-roadmap-stage" aria-label="职业技术栈选择">
@@ -407,7 +456,10 @@ export function CareerRoadmapPanel() {
             <p>拖动、滚动或使用方向键</p>
             <OptionWheel
               items={careerPaths.map((path) => path.name)}
-              onChange={(index) => setSelectedIndex(index)}
+              onChange={(index) => {
+                setSelectedIndex(index);
+                setSelectedTech(null);
+              }}
               fontSize={3}
               tilt={0}
               blur={1}
@@ -424,12 +476,16 @@ export function CareerRoadmapPanel() {
           </div>
 
           <div className="career-stack-panel" aria-live="polite">
-            <CareerTechStackMatter technologies={technologies} />
+            <LazyCareerTechStackMatter
+              technologies={technologies}
+              selectedTechnology={selectedTech}
+              onSelectTechnology={(tech) => setSelectedTech(tech)}
+            />
             <header className="career-stack-panel__header">
               <div>
                 <div className="career-roadmap-stage__eyebrow">
                   <span>03</span>
-                  <span>Career map / choose a path</span>
+                  <span>Career map / click any tech tag</span>
                 </div>
               </div>
               <Link href={roadmapUrl} target="_blank" rel="noreferrer">
@@ -459,9 +515,82 @@ export function CareerRoadmapPanel() {
               >
                 <div className="career-stack-panel__intro">
                   <p>{selected.description}</p>
+                  <div className="career-stack-panel__chips">
+                    {selected.steps.map(([label, detail]) => {
+                      const primaryToken = detail.split("·")[0]?.trim() ?? label;
+                      const active = selectedTech === primaryToken;
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => setSelectedTech(primaryToken)}
+                          className={
+                            active ? "career-stack-chip is-active" : "career-stack-chip"
+                          }
+                        >
+                          {label} · {primaryToken}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </motion.div>
             </AnimatePresence>
+
+            {selectedTech ? (
+              <aside
+                data-testid="career-linked-resources"
+                className="career-linked-drawer"
+                aria-label={`${selectedTech} 站内精选资源`}
+              >
+                <div className="career-linked-drawer__head">
+                  <span className="career-linked-drawer__title">
+                    <Compass size={14} aria-hidden="true" />「{selectedTech}
+                    」站内精选资源联动
+                  </span>
+                  <div className="career-linked-drawer__actions">
+                    <Link
+                      href={buildRoadmapResourcesHref(selectedTech)}
+                      className="career-linked-drawer__all"
+                    >
+                      去资源页查看全部
+                      <ArrowUpRight size={14} />
+                    </Link>
+                    <button
+                      type="button"
+                      aria-label="关闭联动卡片"
+                      onClick={() => setSelectedTech(null)}
+                      className="career-linked-drawer__close"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+                {loadingMatches ? (
+                  <p className="career-linked-drawer__empty">正在匹配站内资源…</p>
+                ) : matchedResources.length > 0 ? (
+                  <div className="career-linked-drawer__list">
+                    {matchedResources.map((item) => (
+                      <a
+                        key={item.id}
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="career-linked-drawer__item"
+                      >
+                        <span className="career-linked-drawer__cat">{item.category}</span>
+                        <strong>{item.title}</strong>
+                      </a>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="career-linked-drawer__empty">
+                    站内暂无直接命中「{selectedTech}
+                    」的资源，可点击右侧按钮前往资源库探索更多分类。
+                  </p>
+                )}
+              </aside>
+            ) : null}
           </div>
         </div>
       </div>

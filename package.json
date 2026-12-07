@@ -19,6 +19,7 @@
     "sync:campus-projects": "tsx scripts/campus-project-avatars.ts",
     "sync:campus-project-avatars": "tsx scripts/campus-project-avatars.ts",
     "friend-link-bot": "tsx scripts/friend-link-bot.ts",
+    "test": "vitest run",
     "test:friend-links": "tsx --test scripts/friend-link-bot.test.ts scripts/campus-project-avatars.test.ts scripts/remote-resource-admin.test.ts scripts/visitor-count.test.ts scripts/analytics.test.ts",
     "test:mobile-ui": "node .agents/skills/jufe-mobile-ui/scripts/audit-mobile.mjs",
     "postinstall": "prisma generate"
@@ -55,6 +56,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.3.3",
     "eslint-config-prettier": "^10.1.8",
+    "fast-check": "^4.11.0",
     "playwright": "^1.60.0",
     "prettier": "^3.9.6",
     "prettier-plugin-tailwindcss": "^0.7.1",
@@ -62,7 +64,8 @@
     "sharp": "0.35.3",
     "tailwindcss": "^4",
     "tsx": "^4.20.5",
-    "typescript": "^5"
+    "typescript": "^5",
+    "vitest": "^5.1.2"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

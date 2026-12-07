@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { isIP } from "node:net";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -9,6 +8,8 @@ import { promisify } from "node:util";
 
 import { chromium } from "playwright";
 
+import { validatePublicHttpUrl } from "../src/lib/ssrf";
+import { normalizeTags } from "../src/lib/tags";
 import {
   syncCampusProjectSubmission,
   type RepositorySnapshot,
@@ -152,11 +153,12 @@ function normalizeFieldLabel(value: string) {
     .toLowerCase();
 }
 
-function fieldForLabel(label: string): IssueField | null {
+function matchFieldLabel<T extends string>(
+  label: string,
+  labelMap: Record<T, string[]>,
+): T | null {
   const normalized = normalizeFieldLabel(label);
-  for (const [field, labels] of Object.entries(FIELD_LABELS) as Array<
-    [IssueField, string[]]
-  >) {
+  for (const [field, labels] of Object.entries(labelMap) as Array<[T, string[]]>) {
     if (labels.some((candidate) => normalizeFieldLabel(candidate) === normalized)) {
       return field;
     }
@@ -164,16 +166,12 @@ function fieldForLabel(label: string): IssueField | null {
   return null;
 }
 
+function fieldForLabel(label: string): IssueField | null {
+  return matchFieldLabel(label, FIELD_LABELS);
+}
+
 function projectFieldForLabel(label: string): ProjectIssueField | null {
-  const normalized = normalizeFieldLabel(label);
-  for (const [field, labels] of Object.entries(PROJECT_FIELD_LABELS) as Array<
-    [ProjectIssueField, string[]]
-  >) {
-    if (labels.some((candidate) => normalizeFieldLabel(candidate) === normalized)) {
-      return field;
-    }
-  }
-  return null;
+  return matchFieldLabel(label, PROJECT_FIELD_LABELS);
 }
 
 function cleanIssueValue(value: string) {
@@ -277,15 +275,9 @@ export function parseFriendLinkIssueBody(body: string): FriendLinkIssueData | nu
 }
 
 function normalizeProjectTags(value: string) {
-  return Array.from(
-    new Set(
-      value
-        .split(/[,，、\s]+/)
-        .map((tag) => tag.replace(/^#/, "").trim())
-        .filter((tag) => Boolean(tag) && tag !== "未提供"),
-    ),
-  )
-    .filter((tag) => tag.length <= 20)
+  return normalizeTags(value.replace(/[、\s]+/g, ","))
+    .map((tag) => tag.replace(/^#/, "").trim())
+    .filter((tag) => Boolean(tag) && tag !== "未提供" && tag.length <= 20)
     .slice(0, 8);
 }
 
@@ -483,95 +475,15 @@ export function shouldReviewIssue(
 }
 
 export function normalizePublicHttpUrl(value: string) {
-  let parsed: URL;
   try {
-    parsed = new URL(value.trim());
+    const parsed = validatePublicHttpUrl(value);
+    if (!parsed.pathname) {
+      parsed.pathname = "/";
+    }
+    return parsed.toString();
   } catch {
     return null;
   }
-
-  if (!isSafePublicHttpUrl(parsed)) {
-    return null;
-  }
-
-  if (!parsed.pathname) {
-    parsed.pathname = "/";
-  }
-  return parsed.toString();
-}
-
-function isSafePublicHttpUrl(parsed: URL) {
-  if (!["http:", "https:"].includes(parsed.protocol)) {
-    return false;
-  }
-
-  const hostname = parsed.hostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.$/, "");
-  if (!hostname || parsed.username || parsed.password) {
-    return false;
-  }
-
-  if (
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname === "metadata.google.internal" ||
-    hostname.endsWith(".internal")
-  ) {
-    return false;
-  }
-
-  if (isUnsafeIpv4Host(hostname) || isUnsafeIpv6Host(hostname)) {
-    return false;
-  }
-
-  return true;
-}
-
-function isUnsafeIpv4Host(hostname: string) {
-  const parts = hostname.split(".");
-  if (parts.length !== 4 || parts.some((part) => !/^\d+$/.test(part))) {
-    return false;
-  }
-
-  const octets = parts.map(Number);
-  if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
-    return true;
-  }
-
-  const [first, second] = octets as [number, number, number, number];
-  return (
-    first === 0 ||
-    first === 10 ||
-    first === 127 ||
-    (first === 100 && second >= 64 && second <= 127) ||
-    (first === 169 && second === 254) ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && (second === 0 || second === 168)) ||
-    (first === 198 && second >= 18 && second <= 19)
-  );
-}
-
-function isUnsafeIpv6Host(hostname: string) {
-  if (isIP(hostname) !== 6) {
-    return false;
-  }
-
-  const normalized = hostname.toLowerCase();
-  if (
-    normalized === "::" ||
-    normalized === "::1" ||
-    normalized.startsWith("::ffff:") ||
-    normalized.startsWith("fc") ||
-    normalized.startsWith("fd") ||
-    /^fe[89ab]/.test(normalized)
-  ) {
-    return true;
-  }
-
-  const mappedIpv4 = normalized.match(/:ffff:(\d+(?:\.\d+){3})$/);
-  return mappedIpv4 ? isUnsafeIpv4Host(mappedIpv4[1]!) : false;
 }
 
 export async function verifyReciprocalLink(
@@ -1099,12 +1011,13 @@ async function reviewFriendLinkIssue(issue: GitHubIssue, github: GitHubClient) {
     await writeFile(sourcePath, merged.content, "utf8");
   }
 
-  const commitSha = await commitAndPushFriendLink(
-    repoRoot,
-    friend,
-    issue.number,
-    merged.changed,
-  );
+  const commitSha = merged.changed
+    ? await commitAndPushPaths(
+        repoRoot,
+        [FRIENDS_SOURCE_PATH],
+        `feat(friends): add ${friend.siteName} (#${issue.number})`,
+      )
+    : "";
   await github.addComment(
     issue.number,
     [
@@ -1194,12 +1107,10 @@ async function reviewOpenSourceProjectIssue(issue: GitHubIssue, github: GitHubCl
     await writeFile(migrationPath, migration.content, "utf8");
   }
 
-  const commitSha = await commitAndPushOpenSourceProject(
+  const commitSha = await commitAndPushPaths(
     repoRoot,
-    project,
-    issue.number,
-    relativePath,
-    campusProjectSync?.relativePaths ?? [],
+    [relativePath, ...(campusProjectSync?.relativePaths ?? [])],
+    `feat(resources): add ${project.projectName} (#${issue.number})`,
   );
   await github.addComment(
     issue.number,
@@ -1218,20 +1129,40 @@ async function reviewOpenSourceProjectIssue(issue: GitHubIssue, github: GitHubCl
   console.log(`Accepted open-source project issue #${issue.number}.`);
 }
 
-async function rejectIssue(github: GitHubClient, issueNumber: number, message: string) {
-  await github.addComment(issueNumber, `${REJECT_COMMENT_MARKER}\n${message}`);
+async function rejectSubmissionIssue(
+  github: GitHubClient,
+  issueNumber: number,
+  marker: string,
+  kindLabel: string,
+  message: string,
+) {
+  await github.addComment(issueNumber, `${marker}\n${message}`);
   await github.closeIssue(issueNumber, "not_planned");
-  console.log(`Rejected friend link issue #${issueNumber}.`);
+  console.log(`Rejected ${kindLabel} issue #${issueNumber}.`);
 }
 
-async function rejectOpenSourceProjectIssue(
+function rejectIssue(github: GitHubClient, issueNumber: number, message: string) {
+  return rejectSubmissionIssue(
+    github,
+    issueNumber,
+    REJECT_COMMENT_MARKER,
+    "friend link",
+    message,
+  );
+}
+
+function rejectOpenSourceProjectIssue(
   github: GitHubClient,
   issueNumber: number,
   message: string,
 ) {
-  await github.addComment(issueNumber, `${PROJECT_REJECT_COMMENT_MARKER}\n${message}`);
-  await github.closeIssue(issueNumber, "not_planned");
-  console.log(`Rejected open-source project issue #${issueNumber}.`);
+  return rejectSubmissionIssue(
+    github,
+    issueNumber,
+    PROJECT_REJECT_COMMENT_MARKER,
+    "open-source project",
+    message,
+  );
 }
 
 async function deferIssue(
@@ -1258,27 +1189,25 @@ async function deferIssue(
   console.log(`Deferred friend-link check for #${issueNumber}.`);
 }
 
-async function commitAndPushFriendLink(
+async function commitAndPushPaths(
   repoRoot: string,
-  friend: FriendLinkIssueData,
-  issueNumber: number,
-  changed: boolean,
+  filePaths: string[],
+  commitMessage: string,
 ) {
-  if (!changed) {
-    return "";
-  }
-
-  await git(repoRoot, ["add", "--", FRIENDS_SOURCE_PATH]);
-  const staged = await git(repoRoot, ["diff", "--cached", "--name-only"]);
+  const gitPaths = filePaths.map((filePath) => filePath.split(path.sep).join("/"));
+  await git(repoRoot, ["add", "--", ...gitPaths]);
+  const staged = await git(repoRoot, [
+    "diff",
+    "--cached",
+    "--name-only",
+    "--",
+    ...gitPaths,
+  ]);
   if (!staged.trim()) {
     return "";
   }
 
-  await git(repoRoot, [
-    "commit",
-    "-m",
-    `feat(friends): add ${friend.siteName} (#${issueNumber})`,
-  ]);
+  await git(repoRoot, ["commit", "-m", commitMessage]);
   const sha = (await git(repoRoot, ["rev-parse", "--short", "HEAD"])).trim();
   await git(repoRoot, ["push", "origin", "HEAD:main"]);
   return sha;
@@ -1312,38 +1241,6 @@ async function findExistingOpenSourceProjectMigration(
   }
 
   return null;
-}
-
-async function commitAndPushOpenSourceProject(
-  repoRoot: string,
-  project: OpenSourceProjectIssueData,
-  issueNumber: number,
-  relativePath: string,
-  companionPaths: string[] = [],
-) {
-  const gitPaths = [relativePath, ...companionPaths].map((filePath) =>
-    filePath.split(path.sep).join("/"),
-  );
-  await git(repoRoot, ["add", "--", ...gitPaths]);
-  const staged = await git(repoRoot, [
-    "diff",
-    "--cached",
-    "--name-only",
-    "--",
-    ...gitPaths,
-  ]);
-  if (!staged.trim()) {
-    return "";
-  }
-
-  await git(repoRoot, [
-    "commit",
-    "-m",
-    `feat(resources): add ${project.projectName} (#${issueNumber})`,
-  ]);
-  const sha = (await git(repoRoot, ["rev-parse", "--short", "HEAD"])).trim();
-  await git(repoRoot, ["push", "origin", "HEAD:main"]);
-  return sha;
 }
 
 async function git(cwd: string, args: string[]) {

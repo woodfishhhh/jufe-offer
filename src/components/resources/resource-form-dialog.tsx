@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { Loader2, Sparkles } from "lucide-react";
 import { Modal } from "@/components/modal";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -9,7 +10,11 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { CATEGORY_VALUES } from "@/data/categories";
+import { formatShanghaiDateTimeLocal, parseShanghaiDateTimeInput } from "@/lib/deadline";
+import type { LinkMetadata } from "@/lib/link-metadata";
 import type { ResourceDto } from "@/lib/resources";
+import { normalizeTags } from "@/lib/tags";
+import { readApiError } from "@/lib/utils";
 import type { ResourceInput } from "@/schemas/resource";
 
 type Props = {
@@ -33,17 +38,6 @@ const emptyForm = {
   deadlineAt: "",
 };
 
-function toDateTimeLocalValue(iso: string | null) {
-  if (!iso) return "";
-  const date = new Date(iso);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function toIsoDateTime(value: string) {
-  return value ? new Date(value).toISOString() : null;
-}
-
 export function ResourceFormDialog({
   open,
   resource,
@@ -62,18 +56,47 @@ export function ResourceFormDialog({
           category: resource.category as (typeof CATEGORY_VALUES)[number],
           tags: resource.tags.join("，"),
           isFeatured: resource.isFeatured,
-          startsAt: toDateTimeLocalValue(resource.startsAt),
-          deadlineAt: toDateTimeLocalValue(resource.deadlineAt),
+          startsAt: formatShanghaiDateTimeLocal(resource.startsAt),
+          deadlineAt: formatShanghaiDateTimeLocal(resource.deadlineAt),
         }
       : emptyForm,
   );
+  const [fetchingMeta, setFetchingMeta] = useState(false);
+  const [metaMessage, setMetaMessage] = useState("");
+
+  async function autofillFromUrl() {
+    if (!form.url.trim()) return;
+    setFetchingMeta(true);
+    setMetaMessage("");
+    try {
+      const response = await fetch("/api/link-metadata", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: form.url.trim() }),
+      });
+      if (!response.ok) {
+        const apiError = await readApiError(response);
+        setMetaMessage(apiError.message);
+        return;
+      }
+      const { data } = (await response.json()) as { data: LinkMetadata };
+      setForm((current) => ({
+        ...current,
+        url: data.url || current.url,
+        title: current.title.trim() || data.title,
+        description: current.description.trim() || data.description,
+        tags: current.tags.trim() || data.suggestedTags.join("，"),
+      }));
+    } catch {
+      setMetaMessage("暂时无法识别该链接，请手动填写。");
+    } finally {
+      setFetchingMeta(false);
+    }
+  }
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    const tags = form.tags
-      .split(/[,，]/)
-      .map((tag) => tag.trim())
-      .filter(Boolean);
+    const tags = normalizeTags(form.tags);
     await onSubmit({
       title: form.title,
       description: form.description,
@@ -81,8 +104,8 @@ export function ResourceFormDialog({
       category: form.category,
       tags,
       isFeatured: form.isFeatured,
-      startsAt: toIsoDateTime(form.startsAt),
-      deadlineAt: toIsoDateTime(form.deadlineAt),
+      startsAt: parseShanghaiDateTimeInput(form.startsAt, "start"),
+      deadlineAt: parseShanghaiDateTimeInput(form.deadlineAt, "deadline"),
     });
   }
 
@@ -118,17 +141,34 @@ export function ResourceFormDialog({
           />
         </Field>
 
-        <Field id="resource-url" label="资源链接" error={fieldErrors?.url}>
-          <Input
-            id="resource-url"
-            type="url"
-            value={form.url}
-            onChange={(event) =>
-              setForm((current) => ({ ...current, url: event.target.value }))
-            }
-            placeholder="https://"
-            aria-invalid={Boolean(fieldErrors?.url)}
-          />
+        <Field id="resource-url" label="资源链接" error={fieldErrors?.url || metaMessage}>
+          <div className="flex gap-2">
+            <Input
+              id="resource-url"
+              type="url"
+              value={form.url}
+              onChange={(event) => {
+                setMetaMessage("");
+                setForm((current) => ({ ...current, url: event.target.value }));
+              }}
+              placeholder="https://"
+              aria-invalid={Boolean(fieldErrors?.url || metaMessage)}
+            />
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={fetchingMeta || !form.url.trim()}
+              onClick={() => void autofillFromUrl()}
+              className="shrink-0 gap-1.5"
+            >
+              {fetchingMeta ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Sparkles className="size-4" />
+              )}
+              自动补全
+            </Button>
+          </div>
         </Field>
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -167,7 +207,7 @@ export function ResourceFormDialog({
           </Field>
         </div>
         <p className="text-muted-foreground -mt-2 text-xs leading-5">
-          留空即不展示时间；输入按当前设备时区保存，站内统一按北京时间展示。
+          留空即不展示时间；输入与站内展示均严格按北京时间（Asia/Shanghai）解析保存。
         </p>
 
         <div className="grid gap-4 sm:grid-cols-2">

@@ -3,8 +3,9 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useEffectsMode } from "@/hooks/use-effects-mode";
+import { buildRoadmapResourcesHref } from "@/lib/tech-resource-match";
 
 const EnhancedCareerRoadmap = dynamic(
   () =>
@@ -105,12 +106,24 @@ function LiteCareerRoadmap() {
             <p>{selected.description}</p>
           </div>
           <ol className="career-lite__steps">
-            {selected.steps.map((step, index) => (
-              <li key={step}>
-                <span>{String(index + 1).padStart(2, "0")}</span>
-                <strong>{step}</strong>
-              </li>
-            ))}
+            {selected.steps.map((step, index) => {
+              const primaryTech = step.split("·")[0]?.trim() ?? step;
+              return (
+                <li key={step}>
+                  <Link
+                    href={buildRoadmapResourcesHref(primaryTech)}
+                    className="flex w-full items-center gap-3 text-inherit no-underline"
+                  >
+                    <span>{String(index + 1).padStart(2, "0")}</span>
+                    <strong>{step}</strong>
+                    <ArrowUpRight
+                      className="ml-auto size-3.5 opacity-45"
+                      aria-hidden="true"
+                    />
+                  </Link>
+                </li>
+              );
+            })}
           </ol>
           <Link href={selected.href} target="_blank" rel="noreferrer">
             查看完整路线
@@ -124,5 +137,33 @@ function LiteCareerRoadmap() {
 
 export function ResponsiveCareerRoadmap() {
   const effectsMode = useEffectsMode();
-  return effectsMode === "enhanced" ? <EnhancedCareerRoadmap /> : <LiteCareerRoadmap />;
+  const slotRef = useRef<HTMLDivElement>(null);
+  const [nearViewport, setNearViewport] = useState(false);
+
+  useEffect(() => {
+    if (effectsMode !== "enhanced") return;
+    const node = slotRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry?.isIntersecting) {
+          setNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "35% 0px", threshold: 0.01 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [effectsMode]);
+
+  if (effectsMode !== "enhanced") {
+    return <LiteCareerRoadmap />;
+  }
+
+  return (
+    <div ref={slotRef} className="h-full min-h-0 w-full">
+      {nearViewport ? <EnhancedCareerRoadmap /> : <LiteCareerRoadmap />}
+    </div>
+  );
 }

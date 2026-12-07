@@ -13,6 +13,8 @@ import {
 
 type CareerTechStackMatterProps = {
   technologies: readonly string[];
+  selectedTechnology?: string | null;
+  onSelectTechnology?: (technology: string) => void;
 };
 
 type CapsuleBody = {
@@ -32,10 +34,20 @@ type MatterMouseWithHandlers = Matter.Mouse & {
 const WALL_THICKNESS = 96;
 const STEP_MS = 1000 / 60;
 
-export function CareerTechStackMatter({ technologies }: CareerTechStackMatterProps) {
+export function CareerTechStackMatter({
+  technologies,
+  selectedTechnology,
+  onSelectTechnology,
+}: CareerTechStackMatterProps) {
   const fieldRef = useRef<HTMLDivElement>(null);
+  const onSelectRef = useRef(onSelectTechnology);
+  const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
   const [spriteFailed, setSpriteFailed] = useState(false);
   const technologyKey = technologies.join("|");
+
+  useEffect(() => {
+    onSelectRef.current = onSelectTechnology;
+  }, [onSelectTechnology]);
 
   useEffect(() => {
     const sprite = new Image();
@@ -252,19 +264,39 @@ export function CareerTechStackMatter({ technologies }: CareerTechStackMatterPro
       animationFrame = window.requestAnimationFrame(tick);
     };
 
+    const recordPointerDown = (event: PointerEvent) => {
+      pointerDownRef.current = { x: event.clientX, y: event.clientY };
+    };
+
     const activateCapsule = (event: MouseEvent) => {
       const element = (event.target as HTMLElement).closest<HTMLButtonElement>(
         "[data-career-capsule]",
       );
+      if (!element) return;
+      const down = pointerDownRef.current;
+      pointerDownRef.current = null;
+      const movedDistance = down
+        ? Math.hypot(event.clientX - down.x, event.clientY - down.y)
+        : 0;
+
       const capsule = capsules.find((item) => item.element === element);
-      if (!capsule) return;
-      Matter.Body.setVelocity(capsule.body, {
-        x: (Math.random() - 0.5) * 8,
-        y: -5 - Math.random() * 2,
-      });
-      Matter.Body.setAngularVelocity(capsule.body, (Math.random() - 0.5) * 0.24);
+      if (capsule) {
+        Matter.Body.setVelocity(capsule.body, {
+          x: (Math.random() - 0.5) * 8,
+          y: -5 - Math.random() * 2,
+        });
+        Matter.Body.setAngularVelocity(capsule.body, (Math.random() - 0.5) * 0.24);
+      }
+
+      if (movedDistance < 8) {
+        const techName = element.dataset.careerCapsule;
+        if (techName) {
+          onSelectRef.current?.(techName);
+        }
+      }
     };
 
+    field.addEventListener("pointerdown", recordPointerDown);
     field.addEventListener("click", activateCapsule);
     const resizeObserver = new ResizeObserver(([entry]) => {
       if (!entry) return;
@@ -287,6 +319,7 @@ export function CareerTechStackMatter({ technologies }: CareerTechStackMatterPro
       window.cancelAnimationFrame(startFrame);
       window.clearTimeout(resizeTimer);
       resizeObserver.disconnect();
+      field.removeEventListener("pointerdown", recordPointerDown);
       field.removeEventListener("click", activateCapsule);
       destroyWorld();
     };
@@ -309,9 +342,14 @@ export function CareerTechStackMatter({ technologies }: CareerTechStackMatterPro
           <button
             key={technology}
             type="button"
-            className="career-matter-capsule"
-            data-career-capsule
-            aria-label={`${technology}，可拖动`}
+            className={
+              selectedTechnology === technology
+                ? "career-matter-capsule is-selected"
+                : "career-matter-capsule"
+            }
+            data-career-capsule={technology}
+            aria-pressed={selectedTechnology === technology}
+            aria-label={`${technology}，点击筛选站内精选资源，可拖动`}
           >
             {spriteStyle && !spriteFailed ? (
               <span

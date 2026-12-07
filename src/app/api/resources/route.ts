@@ -1,5 +1,4 @@
 import { NextRequest } from "next/server";
-import { Prisma } from "@prisma/client";
 import { jsonError, jsonOk, zodErrorResponse } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
 import { hasResourceAdminAccess } from "@/lib/resource-admin";
@@ -7,6 +6,7 @@ import {
   proxyRemoteResourceRequest,
   shouldUseRemoteResources,
 } from "@/lib/remote-resources";
+import { getResourceIndex, invalidateResourceIndex } from "@/lib/resource-index";
 import { toResourceDto } from "@/lib/resources";
 import { stringifyTags } from "@/lib/tags";
 import { resourceInputSchema, resourceQuerySchema } from "@/schemas/resource";
@@ -30,36 +30,17 @@ export async function GET(request: NextRequest) {
       return proxyRemoteResourceRequest(request, "/api/resources");
     }
 
-    const { q, category, featured, sort } = parsed.data;
-    const where: Prisma.ResourceWhereInput = {};
+    const { index, cacheHit } = await getResourceIndex();
+    const payload = index.querySerializedJson(parsed.data);
 
-    if (category) {
-      where.category = category;
-    }
-
-    if (featured === "1" || featured === "true") {
-      where.isFeatured = true;
-    }
-
-    if (q) {
-      where.OR = [
-        { title: { contains: q } },
-        { description: { contains: q } },
-        { category: { contains: q } },
-        { tags: { contains: q } },
-      ];
-    }
-
-    const resources = await prisma.resource.findMany({
-      where,
-      include: { repositoryProfile: true },
-      orderBy:
-        sort === "title"
-          ? [{ title: "asc" }, { updatedAt: "desc" }]
-          : [{ createdAt: "desc" }],
+    return new Response(payload, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Resource-Cache": cacheHit ? "HIT" : "MISS",
+      },
     });
-
-    return jsonOk(resources.map(toResourceDto));
   } catch {
     return jsonError("资源列表暂时无法加载，请稍后重试。", 500);
   }
@@ -102,6 +83,7 @@ export async function POST(request: NextRequest) {
       include: { repositoryProfile: true },
     });
 
+    invalidateResourceIndex();
     return jsonOk(toResourceDto(created), 201);
   } catch {
     return jsonError("新增资源失败，请稍后重试。", 500);

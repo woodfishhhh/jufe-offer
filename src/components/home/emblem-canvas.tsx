@@ -1,8 +1,7 @@
 "use client";
 
-import { useEffect, useState, type ComponentType } from "react";
-
-import type { AsciiObjectProps } from "@/components/canvasui/AsciiObject";
+import dynamic from "next/dynamic";
+import { useEffect, useRef, useState } from "react";
 import { ResilientImage } from "@/components/resilient-image";
 import { site } from "@/data/site";
 import { useEffectsMode } from "@/hooks/use-effects-mode";
@@ -10,41 +9,61 @@ import { scheduleIdle, supportsWebGL2 } from "@/lib/client-performance";
 import { reportPerformanceReady } from "@/lib/client-rum";
 import { cn } from "@/lib/utils";
 
+const LazyAsciiObject = dynamic(
+  () => import("@/components/canvasui/AsciiObject").then((module) => module.AsciiObject),
+  { ssr: false },
+);
+
 export function EmblemCanvas({ className }: { className?: string }) {
-  const [renderer, setRenderer] = useState<ComponentType<AsciiObjectProps> | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [inViewport, setInViewport] = useState(false);
+  const [shouldLoad, setShouldLoad] = useState(false);
   const [mode, setMode] = useState<"loading" | "active" | "fallback">("loading");
   const effectsMode = useEffectsMode();
   const effectsAllowed = effectsMode === "enhanced";
 
   useEffect(() => {
     if (!effectsAllowed) return;
+    const node = containerRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry?.isIntersecting) {
+          setInViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "120px 0px", threshold: 0.01 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [effectsAllowed]);
+
+  useEffect(() => {
+    if (!effectsAllowed || !inViewport) return;
     let cancelled = false;
     const cancelIdle = scheduleIdle(() => {
-      setMode("loading");
+      if (cancelled) return;
       if (!supportsWebGL2()) {
         setMode("fallback");
         return;
       }
-      import("@/components/canvasui/AsciiObject")
-        .then((module) => {
-          if (!cancelled) setRenderer(() => module.AsciiObject);
-        })
-        .catch(() => {
-          if (!cancelled) setMode("fallback");
-        });
-    }, 700);
+      setMode("loading");
+      setShouldLoad(true);
+    }, 500);
     return () => {
       cancelled = true;
       cancelIdle();
     };
-  }, [effectsAllowed]);
-
-  const Renderer = renderer;
+  }, [effectsAllowed, inViewport]);
 
   return (
-    <div className={cn("relative h-full min-h-[360px] w-full", className)}>
-      {effectsAllowed && Renderer && mode !== "fallback" ? (
-        <Renderer
+    <div
+      ref={containerRef}
+      className={cn("relative h-full min-h-[360px] w-full", className)}
+    >
+      {effectsAllowed && shouldLoad && mode !== "fallback" ? (
+        <LazyAsciiObject
           src="/models/jc.glb"
           className={cn(
             "h-full w-full transition-opacity duration-250 ease-[var(--ease-out)]",

@@ -12,6 +12,7 @@ import {
   type CandidateCategoryValue,
 } from "@/data/candidates";
 import { prisma } from "@/lib/prisma";
+import { invalidateResourceIndex } from "@/lib/resource-index";
 import { parseTags, stringifyTags } from "@/lib/tags";
 import type { CandidateIngestInput } from "@/schemas/candidate";
 import type { CandidateDto } from "@/types/candidate";
@@ -118,10 +119,19 @@ function resourceData(candidate: Candidate) {
   };
 }
 
+function isRetryableTransactionError(error: unknown): boolean {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    return error.code === "P2034";
+  }
+  const message = error instanceof Error ? error.message : "";
+  return /SQLITE_BUSY|database is locked|write conflict/i.test(message);
+}
+
 async function publishCandidate(
   tx: TransactionClient,
   candidate: Candidate,
   duplicatePolicy: "mark" | "reject",
+  alreadyClaimed = false,
 ) {
   const data = resourceData(candidate);
   const existingResource = await findResourceByUrl(tx, data.url);
@@ -147,19 +157,25 @@ async function publishCandidate(
     return { action: "duplicate" as const, resource: existingResource };
   }
 
-  const resource = await tx.resource.create({ data });
-  const approved = await tx.candidate.updateMany({
-    where: { id: candidate.id, status: CandidateStatus.PENDING },
-    data: {
-      status: CandidateStatus.APPROVED,
-      reviewNote: "OpenClaw 自动采集并直接发布。",
-      reviewedAt: new Date(),
-      resourceId: resource.id,
-    },
-  });
-  if (approved.count !== 1) {
-    throw new CandidateStateConflictError();
+  if (!alreadyClaimed) {
+    const claimed = await tx.candidate.updateMany({
+      where: { id: candidate.id, status: CandidateStatus.PENDING },
+      data: {
+        status: CandidateStatus.APPROVED,
+        reviewNote: "OpenClaw 自动采集并直接发布。",
+        reviewedAt: new Date(),
+      },
+    });
+    if (claimed.count !== 1) {
+      throw new CandidateStateConflictError();
+    }
   }
+
+  const resource = await tx.resource.create({ data });
+  await tx.candidate.update({
+    where: { id: candidate.id },
+    data: { resourceId: resource.id },
+  });
 
   return { action: "published" as const, resource };
 }
@@ -232,7 +248,11 @@ async function ingestCandidateOnce(
 export async function ingestCandidate(input: CandidateIngestInput) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return await ingestCandidateOnce(input);
+      const result = await ingestCandidateOnce(input);
+      if (result.action === "published") {
+        invalidateResourceIndex();
+      }
+      return result;
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -249,23 +269,55 @@ export async function ingestCandidate(input: CandidateIngestInput) {
 }
 
 export async function approveCandidate(candidateId: string) {
-  return prisma.$transaction(async (tx) => {
-    const candidate = await tx.candidate.findUnique({
-      where: { id: candidateId },
-    });
-    if (!candidate) {
-      throw new CandidateNotFoundError();
-    }
-    if (candidate.status !== CandidateStatus.PENDING) {
-      throw new CandidateStateConflictError();
-    }
+  const maxAttempts = 6;
 
-    const result = await publishCandidate(tx, candidate, "reject");
-    const updated = await tx.candidate.findUniqueOrThrow({
-      where: { id: candidate.id },
-    });
-    return { candidate: updated, resource: result.resource };
-  });
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        // Acquire the write lock first via atomic conditional state transition.
+        // Only the single caller observing count === 1 may proceed to create Resource.
+        const claimed = await tx.candidate.updateMany({
+          where: { id: candidateId, status: CandidateStatus.PENDING },
+          data: {
+            status: CandidateStatus.APPROVED,
+            reviewNote: "管理员审核通过。",
+            reviewedAt: new Date(),
+          },
+        });
+
+        if (claimed.count !== 1) {
+          const existing = await tx.candidate.findUnique({
+            where: { id: candidateId },
+            select: { id: true },
+          });
+          if (!existing) {
+            throw new CandidateNotFoundError();
+          }
+          throw new CandidateStateConflictError();
+        }
+
+        const candidate = await tx.candidate.findUniqueOrThrow({
+          where: { id: candidateId },
+        });
+        const published = await publishCandidate(tx, candidate, "reject", true);
+        const updated = await tx.candidate.findUniqueOrThrow({
+          where: { id: candidate.id },
+        });
+        return { candidate: updated, resource: published.resource };
+      });
+
+      invalidateResourceIndex();
+      return result;
+    } catch (error) {
+      if (isRetryableTransactionError(error) && attempt + 1 < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw new CandidateStateConflictError();
 }
 
 export async function closeCandidate(

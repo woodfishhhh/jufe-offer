@@ -1,4 +1,9 @@
 import type { RepositoryProfile, Resource, ResourceOrigin } from "@prisma/client";
+import {
+  formatShanghaiDate,
+  formatShanghaiDateTime,
+  isPastDeadline as isPastShanghaiDeadline,
+} from "@/lib/deadline";
 import { parseTags } from "@/lib/tags";
 
 export type RepositoryProfileDto = {
@@ -70,25 +75,13 @@ export function toResourceDto(resource: ResourceWithRepositoryProfile): Resource
 }
 
 export function formatUpdatedAt(iso: string) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(new Date(iso));
+  return formatShanghaiDate(iso);
 }
 
 export function formatResourceDateTime(iso: string) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date(iso));
+  return formatShanghaiDateTime(iso);
 }
 
-export function isPastDeadline(iso: string) {
-  return new Date(iso).getTime() < Date.now();
+export function isPastDeadline(iso: string, now?: Date) {
+  return isPastShanghaiDeadline(iso, now);
 }

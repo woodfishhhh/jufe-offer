@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowUpRight, Github, Heart, Search, Star } from "lucide-react";
+import { ArrowUpRight, CalendarClock, Github, Heart, Search, Star } from "lucide-react";
 import { FlowingWaves } from "@/components/flowing-waves";
 import { DeferredCommunityPanel } from "@/components/home/deferred-community-panel";
 import { EmblemCanvas } from "@/components/home/emblem-canvas";
@@ -109,13 +109,25 @@ export async function HomePageContent({ initialIndex = 0 }: { initialIndex?: num
                 </h2>
               </div>
             </div>
-            <Link
-              href="/resources"
-              className={buttonVariants({ variant: "outline", size: "lg" })}
-            >
-              全部资源
-              <ArrowUpRight />
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href="/api/calendar.ics?upcoming=1"
+                className={cn(
+                  buttonVariants({ variant: "outline", size: "lg" }),
+                  "gap-1.5",
+                )}
+              >
+                <CalendarClock className="size-4" aria-hidden="true" />
+                订阅 .ics 日程
+              </a>
+              <Link
+                href="/resources"
+                className={buttonVariants({ variant: "outline", size: "lg" })}
+              >
+                全部资源
+                <ArrowUpRight />
+              </Link>
+            </div>
           </ScrollReveal>
 
           <form

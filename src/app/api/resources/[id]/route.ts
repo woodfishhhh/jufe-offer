@@ -6,6 +6,7 @@ import {
   proxyRemoteResourceRequest,
   shouldUseRemoteResources,
 } from "@/lib/remote-resources";
+import { invalidateResourceIndex } from "@/lib/resource-index";
 import { toResourceDto } from "@/lib/resources";
 import { stringifyTags } from "@/lib/tags";
 import { resourcePatchSchema } from "@/schemas/resource";
@@ -107,6 +108,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       });
     });
 
+    invalidateResourceIndex();
     return jsonOk(toResourceDto(updated));
   } catch {
     return jsonError("更新资源失败，请稍后重试。", 500);
@@ -134,6 +136,7 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
     }
 
     await prisma.resource.delete({ where: { id } });
+    invalidateResourceIndex();
     return jsonOk({ id });
   } catch {
     return jsonError("删除资源失败，请稍后重试。", 500);

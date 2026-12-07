@@ -1,5 +1,6 @@
 "use client";
 
+import "./resources.css";
 import {
   startTransition,
   useCallback,
@@ -11,9 +12,10 @@ import {
 } from "react";
 import dynamic from "next/dynamic";
 import { usePathname, useSearchParams } from "next/navigation";
-import { Columns3, GitFork, List, Menu, Search, Star } from "lucide-react";
+import { Columns3, Compass, GitFork, List, Menu, Search, Star, X } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/components/auth-provider";
+import { DeadlineRadar } from "@/components/resources/deadline-radar";
 import { OpenSourceProjectApplication } from "@/components/resources/open-source-project-application";
 import { ResourceCard, type ResourceView } from "@/components/resources/resource-card";
 import { Button } from "@/components/ui/button";
@@ -340,6 +342,8 @@ export function ResourceBoard() {
   const category = searchParams.get("category") ?? "";
   const featured = searchParams.get("featured") === "1";
   const sort: SortValue = searchParams.get("sort") === "title" ? "title" : "newest";
+  const fromRoadmap = searchParams.get("from") === "roadmap";
+  const roadmapTech = searchParams.get("tech") ?? q;
   const rawView = searchParams.get("view");
   const requestedView: ResourceView = isResourceView(rawView) ? rawView : "masonry";
   const useThreeMasonryColumns = useSyncExternalStore(
@@ -716,6 +720,46 @@ export function ResourceBoard() {
               </div>
 
               <div className="min-[1024px]:pr-8">
+                {fromRoadmap && roadmapTech ? (
+                  <div
+                    data-testid="roadmap-linkage-banner"
+                    className="border-border bg-card relative my-4 flex flex-wrap items-center justify-between gap-3 overflow-hidden rounded-2xl border px-4 py-3.5"
+                  >
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-y-0 left-0 w-1 bg-[var(--brand-red)]"
+                    />
+                    <div className="flex items-center gap-2.5 text-sm">
+                      <Compass
+                        className="size-4 shrink-0 text-[var(--brand-red)]"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        来自首页技术栈联动：已高亮筛选{" "}
+                        <strong className="font-semibold">「{roadmapTech}」</strong>{" "}
+                        对应的学习路线、开源项目与竞赛资源
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-8 gap-1 text-xs"
+                      onClick={() => updateParams({ q: null, from: null, tech: null })}
+                    >
+                      <X className="size-3.5" />
+                      清除联动筛选
+                    </Button>
+                  </div>
+                ) : null}
+
+                {!loading && !loadError ? (
+                  <DeadlineRadar
+                    resources={resources}
+                    activeCategory={category || undefined}
+                  />
+                ) : null}
+
                 {category === "校内开源项目" ? <OpenSourceProjectNotice /> : null}
 
                 {loading ? (
