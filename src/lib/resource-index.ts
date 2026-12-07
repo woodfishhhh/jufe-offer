@@ -296,7 +296,7 @@ type IndexStoreState = {
   cachedIndex: ResourceSearchIndex | null;
   loadedAtMs: number;
   lastVersionCheckMs: number;
-  sqliteDataVersion: number | null;
+  dbVersionStamp: string | null;
   inFlight: { generation: number; promise: Promise<ResourceSearchIndex> } | null;
 };
 
@@ -311,22 +311,33 @@ function getStoreState(): IndexStoreState {
       cachedIndex: null,
       loadedAtMs: 0,
       lastVersionCheckMs: 0,
-      sqliteDataVersion: null,
+      dbVersionStamp: null,
       inFlight: null,
     };
   }
   return globalForResourceIndex.__jufeResourceIndexState;
 }
 
-async function readSqliteDataVersion(): Promise<number | null> {
+/**
+ * Connection-pool-independent lightweight DB stamp covering both Resource and
+ * RepositoryProfile tables so external process writes (e.g. sync:campus-projects)
+ * are reliably detected across pooled SQLite connections.
+ */
+async function readDbVersionStamp(): Promise<string | null> {
   try {
-    const rows =
-      await prisma.$queryRawUnsafe<Array<{ data_version?: number | bigint }>>(
-        "PRAGMA data_version",
-      );
-    const raw = rows[0]?.data_version;
-    if (typeof raw === "bigint") return Number(raw);
-    return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+    const rows = await prisma.$queryRawUnsafe<
+      Array<{
+        rc?: number | bigint;
+        rm?: number | bigint | string | null;
+        pc?: number | bigint;
+        pm?: number | bigint | string | null;
+      }>
+    >(
+      "SELECT (SELECT COUNT(*) FROM Resource) AS rc, (SELECT COALESCE(MAX(updatedAt), 0) FROM Resource) AS rm, (SELECT COUNT(*) FROM RepositoryProfile) AS pc, (SELECT COALESCE(MAX(updatedAt), 0) FROM RepositoryProfile) AS pm",
+    );
+    const row = rows[0];
+    if (!row) return null;
+    return `${String(row.rc ?? 0)}:${String(row.rm ?? 0)}:${String(row.pc ?? 0)}:${String(row.pm ?? 0)}`;
   } catch {
     return null;
   }
@@ -343,7 +354,7 @@ export function invalidateResourceIndex(): void {
   state.cachedIndex = null;
   state.loadedAtMs = 0;
   state.lastVersionCheckMs = 0;
-  state.sqliteDataVersion = null;
+  state.dbVersionStamp = null;
   state.inFlight = null;
 }
 
@@ -369,18 +380,18 @@ export async function getResourceIndex(options?: {
         return { index: state.cachedIndex, cacheHit: true };
       }
 
-      const currentVersion = await readSqliteDataVersion();
+      const currentStamp = await readDbVersionStamp();
       state.lastVersionCheckMs = now;
       if (
-        currentVersion === null ||
-        state.sqliteDataVersion === null ||
-        currentVersion === state.sqliteDataVersion
+        currentStamp === null ||
+        state.dbVersionStamp === null ||
+        currentStamp === state.dbVersionStamp
       ) {
         return { index: state.cachedIndex, cacheHit: true };
       }
     }
 
-    // TTL expired or external process wrote to SQLite (PRAGMA data_version changed).
+    // TTL expired or external process mutated Resource/RepositoryProfile.
     invalidateResourceIndex();
   }
 
@@ -391,20 +402,20 @@ export async function getResourceIndex(options?: {
 
   const loadGeneration = state.generation;
   const promise = Promise.all([
-    readSqliteDataVersion(),
+    readDbVersionStamp(),
     prisma.resource.findMany({
       include: { repositoryProfile: true },
       orderBy: [{ createdAt: "desc" }],
     }),
   ])
-    .then(([dataVersion, rows]) => {
+    .then(([versionStamp, rows]) => {
       const built = createResourceIndex(rows.map(toResourceDto));
       const finishedAt = Date.now();
       if (state.generation === loadGeneration) {
         state.cachedIndex = built;
         state.loadedAtMs = finishedAt;
         state.lastVersionCheckMs = finishedAt;
-        state.sqliteDataVersion = dataVersion;
+        state.dbVersionStamp = versionStamp;
       }
       if (state.inFlight?.generation === loadGeneration) {
         state.inFlight = null;

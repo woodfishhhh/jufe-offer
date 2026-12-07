@@ -55,7 +55,7 @@
    - IPv6 采用**严格白名单**：仅放行全球单播 `2000::/3`（`(g0 & 0xe000) === 0x2000`），并显式拒绝其中保留子段（`2001::/32` Teredo、`2001:2::/48` Benchmarking、`2001:10::/28`..`2001:20::/28` ORCHID、`2001:db8::/32` Doc、内嵌非公网 IPv4 的 `2002::/16` 6to4）；一切非全球单播地址（含 `::ffff:0:127.0.0.1`、`::ffff:0:169.254.169.254`、`4000::1`、`fc00::/7`、`fe80::/10`）100% 拒绝；
 3. **抗 TOCTOU DNS Rebinding（连接层 IP 固定）**：`assertSafePublicUrl` 单次解析并校验全部 A/AAAA 记录后返回 `{ url, address, family }`；`safeFetchPublicUrl` 通过 `node:http`/`node:https` 自定义 `createPinnedLookup(address, family)` 钩子将 TCP 建连强制绑定到首次校验通过的 `(address, family)`，同时保持 `Host` 与 TLS `servername` (SNI) 正确，杜绝二次 DNS 查询改道；
 4. **重定向与资源卫生**：整条重定向链共享单一 `AbortSignal.timeout(timeoutMs)` 总预算；跨源 3xx 自动剥离 `Authorization`/`Cookie`/`Proxy-Authorization`；3xx 与超大 `Content-Length` 显式取消/销毁响应流；流式字节数严格截断在 `maxBytes`；
-5. **全路径一致覆盖**：`POST /api/link-metadata`（匿名请求绝不附带具私库权限的 `GITHUB_TOKEN`，仅允许显式无权只读变量 `GITHUB_PUBLIC_METADATA_TOKEN`；限流桶 Map 上限 2,048 条并取最右代理 IP + 全局兜底桶）与 `scripts/friend-link-bot.ts`（`fetchPageText` 改走 `safeFetchPublicUrl`，`renderPageWithBrowser` 挂 `context.route("**/*", ...)` 逐请求校验 `assertSafePublicUrl`）均复用同一真源；
+5. **全路径一致覆盖**：`POST /api/link-metadata`（匿名请求绝不附带具私库权限的 `GITHUB_TOKEN`，仅允许显式无权只读变量 `GITHUB_PUBLIC_METADATA_TOKEN`；限流桶 Map 上限 2,048 条并取最右代理 IP + 全局兜底桶）与 `scripts/friend-link-bot.ts`（`verifyReciprocalLink` 遇到 `SsrfValidationError` 立即中止绝不回退浏览器；`fetchPageText` 与 `renderPageWithBrowser` 的 `context.route("**/*", ...)` 全程经由 IP 固定的 `safeFetchPublicUrl` 拉取并以 `route.fulfill()` 回填，零 `route.continue()`，非 `http/https` 与非 `GET/HEAD` 直接 `route.abort("blockedbyclient")`，彻底阻断 Chromium 服务端 302 跳转私网绕过）均复用同一真源；
 6. **线性时间 HTML 解析（零 ReDoS）**：[`src/lib/link-metadata.ts`](../src/lib/link-metadata.ts) 仅扫描 `<head>` 或前 64 KiB，采用单趟无重叠闭合标签状态机解析 `<meta>` 与成对引号属性，并做单趟 HTML 实体解码（杜绝 `&amp;lt;` 双重解码与单引号截断）。
 
 ### 验证证据
@@ -70,9 +70,9 @@
 
 1. **检索语义等价**：对任意资源集合 $R$ 和任意查询组合 $Q = (q, \text{category}, \text{featured}, \text{sort})$，`createResourceIndex(R).query(Q)` 的输出序列与 4 列暴力扫描完全一致；
 2. **进程内强一致**：单调递增 `generation` 保证写后立即可见且旧在途冷加载无法覆盖新状态；
-3. **跨进程新鲜度（R1 P1-3 修复）**：[`src/lib/resource-index.ts`](../src/lib/resource-index.ts) 为 `cachedIndex` 引入 60 秒硬 TTL，并每 2 秒节流查询一次轻量 SQLite `PRAGMA data_version`——热路径 2 秒内 0 次 DB 往返保持 `< 1ms` HTTP TTFB，外部进程（如 `pnpm sync:campus-projects` 或数据库迁移）写库后 ≤ 2 秒内自动感知 `data_version` 变化并重建索引。
+3. **跨进程新鲜度（R1 P1-3 修复）**：[`src/lib/resource-index.ts`](../src/lib/resource-index.ts) 为 `cachedIndex` 引入 60 秒硬 TTL，并每 2 秒节流查询一次连接池无关的轻量表指纹（`Resource` 与 `RepositoryProfile` 的 `COUNT(*)` + `MAX(updatedAt)`）——热路径 2 秒内 0 次 DB 往返保持 `< 1ms` HTTP TTFB，外部进程（如 `pnpm sync:campus-projects` 或数据库迁移）写库后 ≤ 2 秒内自动感知变更并重建索引。
 
-- **验证证据**：[`tests/properties.test.ts`](../tests/properties.test.ts)（Property 1，350 组随机查询）+ [`tests/concurrency-and-invariants.test.ts`](../tests/concurrency-and-invariants.test.ts)（独立第二 `PrismaClient` 连接写库后触发 `PRAGMA data_version` 自动刷新实测）。
+- **验证证据**：[`tests/properties.test.ts`](../tests/properties.test.ts)（Property 1，350 组随机查询）+ [`tests/concurrency-and-invariants.test.ts`](../tests/concurrency-and-invariants.test.ts)（独立第二 `PrismaClient` 连接写库后触发跨进程版本指纹自动刷新实测）。
 
 ---
 

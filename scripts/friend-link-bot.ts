@@ -6,13 +6,15 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { chromium } from "playwright";
+import { chromium, type Route } from "playwright";
 
 import {
   assertSafePublicUrl,
   safeFetchPublicUrl,
+  SsrfValidationError,
   validatePublicHttpUrl,
   type DnsLookupFn,
+  type SafeFetchOptions,
 } from "../src/lib/ssrf";
 import { normalizeTags } from "../src/lib/tags";
 import {
@@ -511,7 +513,10 @@ export async function verifyReciprocalLink(
   let html = "";
   try {
     html = await fetchText(targetUrl);
-  } catch {
+  } catch (error) {
+    if (error instanceof SsrfValidationError) {
+      return { checkedUrls, found: false };
+    }
     // Continue with a real browser: some sites need JavaScript or challenge cookies.
   }
 
@@ -589,19 +594,79 @@ export async function isAllowedBrowserRequestUrl(
   rawUrl: string,
   dnsLookup?: DnsLookupFn,
 ): Promise<boolean> {
-  if (
-    rawUrl === "about:blank" ||
-    rawUrl.startsWith("data:") ||
-    rawUrl.startsWith("blob:")
-  ) {
-    return true;
-  }
   try {
     await assertSafePublicUrl(rawUrl, dnsLookup);
     return true;
   } catch {
     return false;
   }
+}
+
+export type SafeBrowserRouteOptions = Pick<
+  SafeFetchOptions,
+  "dnsLookup" | "fetchImpl" | "transport" | "timeoutMs" | "maxBytes" | "maxRedirects"
+>;
+
+/**
+ * Playwright route interceptor that NEVER calls route.continue().
+ * Every non-http(s) or non-GET/HEAD request is aborted; every http(s) request is fetched
+ * exclusively through IP-pinned safeFetchPublicUrl (validating every redirect hop) and
+ * handed back to Chromium via route.fulfill(), preventing Chromium 302/DNS bypasses.
+ */
+export function createSafeBrowserRouteHandler(options: SafeBrowserRouteOptions = {}) {
+  return async (route: Route) => {
+    const request = route.request();
+    const reqUrl = request.url();
+
+    let parsed: URL;
+    try {
+      parsed = new URL(reqUrl);
+    } catch {
+      await route.abort("blockedbyclient");
+      return;
+    }
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      await route.abort("blockedbyclient");
+      return;
+    }
+
+    const method = request.method().toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      await route.abort("blockedbyclient");
+      return;
+    }
+
+    try {
+      const reqHeaders = request.headers();
+      const result = await safeFetchPublicUrl(reqUrl, {
+        method,
+        timeoutMs: options.timeoutMs ?? 12_000,
+        maxBytes: options.maxBytes ?? 2 * 1024 * 1024,
+        maxRedirects: options.maxRedirects ?? 5,
+        headers: {
+          accept: reqHeaders.accept || "*/*",
+          "user-agent": USER_AGENT,
+        },
+        dnsLookup: options.dnsLookup,
+        fetchImpl: options.fetchImpl,
+        transport: options.transport,
+      });
+
+      const headers: Record<string, string> = { ...(result.responseHeaders ?? {}) };
+      if (!headers["content-type"] && result.contentType) {
+        headers["content-type"] = result.contentType;
+      }
+
+      await route.fulfill({
+        status: result.status,
+        headers,
+        body: result.bodyBuffer ?? Buffer.from(result.body, "utf8"),
+      });
+    } catch {
+      await route.abort("blockedbyclient");
+    }
+  };
 }
 
 async function fetchPageText(url: string) {
@@ -636,14 +701,7 @@ async function renderPageWithBrowser(url: string) {
       userAgent: USER_AGENT,
       viewport: { height: 900, width: 1280 },
     });
-    await context.route("**/*", async (route) => {
-      const allowed = await isAllowedBrowserRequestUrl(route.request().url());
-      if (!allowed) {
-        await route.abort("blockedbyclient");
-        return;
-      }
-      await route.continue();
-    });
+    await context.route("**/*", createSafeBrowserRouteHandler());
     const page = await context.newPage();
     const response = await page.goto(url, {
       timeout: 15_000,

@@ -1,5 +1,7 @@
+import http from "node:http";
 import { performance } from "node:perf_hooks";
 import fc from "fast-check";
+import { chromium } from "playwright";
 import { describe, expect, it } from "vitest";
 import { CATEGORY_VALUES } from "@/data/categories";
 import {
@@ -24,7 +26,12 @@ import {
   validatePublicHttpUrl,
 } from "@/lib/ssrf";
 import { normalizeTags, parseTags, stringifyTags } from "@/lib/tags";
-import { isAllowedBrowserRequestUrl } from "../scripts/friend-link-bot";
+import {
+  createSafeBrowserRouteHandler,
+  isAllowedBrowserRequestUrl,
+  JUFE_OFFER_FRIEND_LINK,
+  verifyReciprocalLink,
+} from "../scripts/friend-link-bot";
 
 const arbTag = fc.string({
   unit: fc.constantFrom(
@@ -543,6 +550,89 @@ describe("Property 4: SSRF URL & IP closure", () => {
         { address: "93.184.216.34", family: 4 },
       ]),
     ).toBe(true);
+  });
+
+  it("P0-3 (R2): verifyReciprocalLink aborts immediately on SsrfValidationError without browser fallback, and Playwright route proxy blocks 302->127.0.0.1 with 0 internal hits", async () => {
+    // (a) SsrfValidationError in fetchText MUST never trigger renderPageText browser fallback.
+    let browserFallbackCalls = 0;
+    const ssrfVerify = await verifyReciprocalLink(
+      "https://evil-redirect.example.com/links",
+      JUFE_OFFER_FRIEND_LINK,
+      {
+        fetchText: async () => {
+          throw new SsrfValidationError("blocked redirect to 127.0.0.1", "private_ipv4");
+        },
+        renderPageText: async () => {
+          browserFallbackCalls += 1;
+          return "<html>should never run</html>";
+        },
+      },
+    );
+    expect(ssrfVerify.found).toBe(false);
+    expect(ssrfVerify.indeterminate).toBeUndefined();
+    expect(browserFallbackCalls).toBe(0);
+
+    // (b) Live local victim server on 127.0.0.1 + real Chromium Playwright context.route proxy.
+    let victimHits = 0;
+    const victimServer = http.createServer((_req, res) => {
+      victimHits += 1;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("INTERNAL_SECRET");
+    });
+    await new Promise<void>((resolve) => victimServer.listen(0, "127.0.0.1", resolve));
+    const address = victimServer.address();
+    const victimPort = typeof address === "object" && address ? address.port : 0;
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const context = await browser.newContext({ serviceWorkers: "block" });
+      const routeHandler = createSafeBrowserRouteHandler({
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        transport: async ({ target }) => {
+          if (target.url.hostname === "evil-redirect.example.com") {
+            return {
+              status: 302,
+              location: `http://127.0.0.1:${victimPort}/secret`,
+              contentType: "",
+              body: "",
+            };
+          }
+          return {
+            status: 200,
+            location: null,
+            contentType: "text/html; charset=utf-8",
+            body: "<html><body><a href='https://jufe.woodfish.site/'>ok</a></body></html>",
+          };
+        },
+      });
+      await context.route("**/*", routeHandler);
+      const page = await context.newPage();
+
+      // 302 -> 127.0.0.1 must be aborted before hitting victimServer.
+      await expect(
+        page.goto("https://evil-redirect.example.com/links", { timeout: 5_000 }),
+      ).rejects.toThrow();
+      expect(victimHits).toBe(0);
+
+      // Non-http(s) scheme must be aborted directly by route handler.
+      const filePage = await context.newPage();
+      await expect(
+        filePage.goto("file:///etc/passwd", { timeout: 5_000 }),
+      ).rejects.toThrow();
+      expect(victimHits).toBe(0);
+
+      // Legitimate public page still fulfills cleanly without ever calling route.continue().
+      const okPage = await context.newPage();
+      const okResponse = await okPage.goto("https://good-friend.example.com/links", {
+        timeout: 5_000,
+      });
+      expect(okResponse?.status()).toBe(200);
+      expect(await okPage.content()).toContain("https://jufe.woodfish.site/");
+      expect(victimHits).toBe(0);
+    } finally {
+      await browser.close();
+      await new Promise<void>((resolve) => victimServer.close(() => resolve()));
+    }
   });
 
   it("P0-2/P2-1/P1-2: HTML metadata parser is O(N) (<20ms on 64KB adversarial ReDoS), keeps apostrophes, avoids double-decoding, and never sends GITHUB_TOKEN", async () => {

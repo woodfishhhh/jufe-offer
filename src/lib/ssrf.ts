@@ -332,15 +332,44 @@ function sanitizeHeadersForHop(
   return cleaned;
 }
 
+const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "content-encoding",
+  "content-length",
+  "set-cookie",
+]);
+
+function filterSafeResponseHeaders(
+  raw: Record<string, string | string[] | undefined>,
+): Record<string, string> {
+  const safe: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const lower = key.toLowerCase();
+    if (!value || HOP_BY_HOP_RESPONSE_HEADERS.has(lower)) continue;
+    safe[lower] = Array.isArray(value) ? value.join(", ") : value;
+  }
+  return safe;
+}
+
 export type PinnedHopResponse = {
   status: number;
   location: string | null;
   contentType: string;
   body: string;
+  bodyBuffer?: Buffer;
+  responseHeaders?: Record<string, string>;
 };
 
 export type PinnedTransportFn = (params: {
   target: SafeResolvedTarget;
+  method: "GET" | "HEAD";
   headers: Record<string, string>;
   maxBytes: number;
   signal: AbortSignal;
@@ -348,6 +377,7 @@ export type PinnedTransportFn = (params: {
 
 const defaultPinnedTransport: PinnedTransportFn = ({
   target,
+  method,
   headers,
   maxBytes,
   signal,
@@ -357,14 +387,18 @@ const defaultPinnedTransport: PinnedTransportFn = ({
     const isHttps = url.protocol === "https:";
     const hostWithoutBrackets = normalizeHost(url.hostname);
     const transport = isHttps ? https : http;
+    const hasAcceptEncoding = Object.keys(headers).some(
+      (k) => k.toLowerCase() === "accept-encoding",
+    );
     const requestOptions: https.RequestOptions = {
       protocol: url.protocol,
       hostname: hostWithoutBrackets,
       port: url.port ? Number(url.port) : isHttps ? 443 : 80,
       path: `${url.pathname || "/"}${url.search}`,
-      method: "GET",
+      method,
       headers: {
         Host: url.host,
+        ...(hasAcceptEncoding ? {} : { "Accept-Encoding": "identity" }),
         ...headers,
       },
       agent: false,
@@ -385,11 +419,12 @@ const defaultPinnedTransport: PinnedTransportFn = ({
       const contentType = Array.isArray(contentTypeHeader)
         ? contentTypeHeader.join(", ")
         : (contentTypeHeader ?? "");
+      const responseHeaders = filterSafeResponseHeaders(res.headers);
 
       if (status >= 300 && status < 400) {
         res.resume();
         res.destroy();
-        resolve({ status, location, contentType, body: "" });
+        resolve({ status, location, contentType, body: "", responseHeaders });
         return;
       }
 
@@ -424,11 +459,14 @@ const defaultPinnedTransport: PinnedTransportFn = ({
       res.on("end", () => {
         if (settled) return;
         settled = true;
+        const bodyBuffer = Buffer.concat(chunks);
         resolve({
           status,
           location,
           contentType,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: bodyBuffer.toString("utf8"),
+          bodyBuffer,
+          responseHeaders,
         });
       });
 
@@ -445,6 +483,7 @@ const defaultPinnedTransport: PinnedTransportFn = ({
 };
 
 export type SafeFetchOptions = {
+  method?: "GET" | "HEAD";
   timeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
@@ -459,12 +498,15 @@ export type SafeFetchResult = {
   status: number;
   contentType: string;
   body: string;
+  bodyBuffer?: Buffer;
+  responseHeaders?: Record<string, string>;
 };
 
 export async function safeFetchPublicUrl(
   rawUrl: string,
   options: SafeFetchOptions = {},
 ): Promise<SafeFetchResult> {
+  const method = options.method ?? "GET";
   const timeoutMs = options.timeoutMs ?? 5000;
   const maxBytes = options.maxBytes ?? 256 * 1024;
   const maxRedirects = options.maxRedirects ?? 3;
@@ -488,7 +530,7 @@ export async function safeFetchPublicUrl(
 
     if (options.fetchImpl) {
       const response = await options.fetchImpl(resolved.url.toString(), {
-        method: "GET",
+        method,
         redirect: "manual",
         headers: hopHeaders,
         signal: totalSignal,
@@ -513,18 +555,25 @@ export async function safeFetchPublicUrl(
         throw new SsrfValidationError("目标页面体积超过安全上限。", "response_too_large");
       }
 
-      const body = await readResponseBodyBounded(response, maxBytes);
+      const { body, bodyBuffer } = await readResponseBodyBounded(response, maxBytes);
+      const rawHeaders: Record<string, string> = {};
+      response.headers.forEach((value, key) => {
+        rawHeaders[key] = value;
+      });
       return {
         url: resolved.url.toString(),
         status: response.status,
         contentType: response.headers.get("content-type") ?? "",
         body,
+        bodyBuffer,
+        responseHeaders: filterSafeResponseHeaders(rawHeaders),
       };
     }
 
     const transport = options.transport ?? defaultPinnedTransport;
     const hopResponse = await transport({
       target: resolved,
+      method,
       headers: hopHeaders,
       maxBytes,
       signal: totalSignal,
@@ -543,6 +592,8 @@ export async function safeFetchPublicUrl(
       status: hopResponse.status,
       contentType: hopResponse.contentType,
       body: hopResponse.body,
+      bodyBuffer: hopResponse.bodyBuffer ?? Buffer.from(hopResponse.body, "utf8"),
+      responseHeaders: hopResponse.responseHeaders,
     };
   }
 
@@ -552,14 +603,14 @@ export async function safeFetchPublicUrl(
 async function readResponseBodyBounded(
   response: Response,
   maxBytes: number,
-): Promise<string> {
+): Promise<{ body: string; bodyBuffer: Buffer }> {
   const reader = response.body?.getReader();
   if (!reader) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
       throw new SsrfValidationError("目标页面体积超过安全上限。", "response_too_large");
     }
-    return text;
+    return { body: buf.toString("utf8"), bodyBuffer: buf };
   }
 
   const chunks: Uint8Array[] = [];
@@ -577,5 +628,6 @@ async function readResponseBodyBounded(
     chunks.push(value);
   }
 
-  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
+  const bodyBuffer = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+  return { body: bodyBuffer.toString("utf8"), bodyBuffer };
 }
